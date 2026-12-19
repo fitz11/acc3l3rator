@@ -1,0 +1,13 @@
+# ESP-IDF partition table for the XIAO ESP32C3 (4 MB flash).
+#
+# `runlog` holds recorded runs: 8 slots of 0x30000 (192 KiB) each.
+# Its subtype is `spiffs` only because the partition parser needs a known
+# subtype; the firmware finds the partition by its label and never treats it
+# as a SPIFFS filesystem. espflash does not erase it when flashing new
+# firmware, so recorded runs survive reflashing.
+#
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x100000,
+runlog,   data, spiffs,  0x110000, 0x180000,
