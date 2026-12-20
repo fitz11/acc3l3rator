@@ -29,7 +29,7 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
@@ -227,7 +227,8 @@ class Link:
                 dump["lines"].append(line)
                 if line.startswith("#"):
                     meta = parse_meta(line)
-                    dump["total"] = int(meta.get("samples", 0) or 0)
+                    if "samples" in meta:  # one key per line since format 2
+                        dump["total"] = int(meta["samples"] or 0)
                 elif line[0] in "-0123456789":
                     dump["n"] += 1
                     if dump["n"] % 200 == 0:
@@ -262,6 +263,53 @@ class Link:
 
 def parse_meta(line: str) -> dict:
     return dict(kv.split("=", 1) for kv in line.lstrip("#").split() if "=" in kv)
+
+
+SECTION_RE = re.compile(r"#\s*\[(\w+)\]\s*$")
+
+
+def parse_header(lines) -> tuple[dict, dict]:
+    """Reads a run CSV's `#` header lines. Returns every key in one dict,
+    and the keys of each `# [section]` by section name.
+
+    Format 2 (one key per line) has `[config]`, the firmware settings the
+    run was recorded with, `[run]`, facts about the recording, and `[data]`,
+    after which the column names start the samples. Format 1 is a single
+    `#` line of keys with no sections. Unknown keys and sections are kept
+    but not used, so newer firmware can add more."""
+    meta: dict = {}
+    sections: dict[str, dict] = {}
+    section = None
+    for line in lines:
+        m = SECTION_RE.match(line)
+        if m:
+            section = m.group(1)
+            sections.setdefault(section, {})
+            continue
+        kv = parse_meta(line)
+        meta.update(kv)
+        if section is not None:
+            sections[section].update(kv)
+    return meta, sections
+
+
+def recording_config(meta: dict, sections: dict) -> dict:
+    """The firmware settings a run was recorded with: its `[config]`
+    section, or for a format-1 file the settings its single line holds."""
+    if "config" in sections:
+        return dict(sections["config"])
+    return {k: meta[k] for k in ("sample_rate_hz",) if k in meta}
+
+
+def describe_config(config: dict) -> list[str]:
+    """Readable fields for a run's recording settings, known ones first."""
+    fields = []
+    for k, v in config.items():
+        if k == "sample_rate_hz":
+            fields.insert(0, f"recorded at {v} Hz")
+        else:
+            fields.append(f"{k}={v}")
+    return fields
 
 
 def find_tool(name: str) -> str | None:
@@ -327,6 +375,7 @@ class Run:
     path: Path
     meta: dict
     data: dict  # column name -> numpy array
+    config: dict = field(default_factory=dict)  # firmware settings when recorded
     forward: ForwardFit | None = None
     forward_error: str = ""
     speed_source: str = ""  # which acceleration the speed estimate integrates
@@ -411,7 +460,9 @@ def infer_forward(run: Run) -> ForwardFit:
 
 
 def load_run_csv(path: Path) -> Run:
-    meta: dict = {}
+    """Reads a run CSV: the `#` header (see `parse_header`), then the
+    column names, then one row per sample."""
+    header: list[str] = []
     cols: list[str] | None = None
     rows: list[list[float]] = []
     with open(path) as f:
@@ -420,7 +471,7 @@ def load_run_csv(path: Path) -> Run:
             if not line or line.startswith("==="):
                 continue
             if line.startswith("#"):
-                meta.update(parse_meta(line))
+                header.append(line)
                 continue
             if cols is None:
                 cols = line.split(",")
@@ -434,10 +485,11 @@ def load_run_csv(path: Path) -> Run:
                 continue
     if not cols or "t_s" not in cols or not rows:
         raise ValueError(f"{path.name} doesn't look like a run CSV from the logger.")
+    meta, sections = parse_header(header)
     arr = np.array(rows)
     data = {c: arr[:, i] for i, c in enumerate(cols)}
     name = f"run {meta['run_id']}" if "run_id" in meta else path.stem
-    return analyse(Run(name, path, meta, data))
+    return analyse(Run(name, path, meta, data, config=recording_config(meta, sections)))
 
 
 def analyse(run: Run) -> Run:
@@ -528,6 +580,7 @@ def run_stats(run: Run, width: int | None = None) -> str:
             k = eighth[0]
             parts.append(f"1/8 mile {t[k]:.2f} s @ {v[k]:.0f} mph")
         parts.append(f"top speed {v.max():.0f} mph ({run.speed_source})")
+    parts += describe_config(run.config)
     gaps = run.meta.get("gaps")
     if gaps and gaps != "0":
         parts.append(f"WARNING: {gaps} missed-sample gaps")
@@ -628,7 +681,7 @@ DEMO_RUNS = [
     ("demo 4 · loose", (-15, 2, 0), 0.90, True),
     ("demo 5 · canted", (20, 50, 0), 1.00, False),
 ]
-DEMO_RATE = 250
+DEMO_RATE = 200  # as the firmware records
 
 
 def demo_pass(t, launch_g: float):
@@ -653,7 +706,7 @@ def demo_run(name: str, angles, launch_g: float, loose: bool, seed: int) -> Run:
     """A synthetic run in the logger's format: the board mounted at `angles`
     (yaw, pitch, roll) in the car, configured with +x as forward."""
     rng = np.random.default_rng(seed)
-    t = np.arange(-DEMO_RATE, 39 * DEMO_RATE) / DEMO_RATE
+    t = np.arange(-DEMO_RATE, 59 * DEMO_RATE) / DEMO_RATE
     fwd, side, turn = demo_pass(t, launch_g)
     moving = (t >= 0) & (np.abs(fwd) + np.abs(side) > 0)
     rot = mounting(*angles)
@@ -682,7 +735,8 @@ def demo_run(name: str, angles, launch_g: float, loose: bool, seed: int) -> Run:
         "trigger_index": str(DEMO_RATE), "forward_axis": "+x", "gaps": "0",
         "bias_g": ",".join(f"{v:.4f}" for v in rest), "demo": "1",
     }
-    return analyse(Run(name, Path(f"<{name}>"), meta, data))
+    config = {"sample_rate_hz": str(DEMO_RATE)}
+    return analyse(Run(name, Path(f"<{name}>"), meta, data, config=config))
 
 
 def demo_runs() -> list[Run]:

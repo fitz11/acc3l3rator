@@ -10,21 +10,23 @@ use crate::run::{Axis, Sample, TriggerMode};
 /// - `dlpf`: the 44 Hz filter removes most engine and driveline vibration
 ///   while keeping launch and shift transients.
 /// - `sample_rate_div`: with the filter on, the rate is 1 kHz / (1 + div).
-///   3 gives 250 Hz.
+///   4 gives 200 Hz: plenty for a drag pass (the filter passes 44 Hz), and
+///   a 1-minute run fits one flash slot.
 pub const MPU: MpuConfig = MpuConfig {
     accel_range: AccelRange::G8,
     gyro_range: GyroRange::Dps500,
     dlpf: Dlpf::Hz44,
-    sample_rate_div: 3,
+    sample_rate_div: 4,
 };
 
 /// Sample rate implied by [`MPU`].
 pub const SAMPLE_RATE_HZ: u32 = MPU.sample_rate_hz();
 
-/// Samples kept per run. 10 000 samples at 250 Hz is 40 seconds, which
-/// covers a slow quarter-mile pass plus braking. Each sample is 16 bytes, so
-/// this buffer takes 160 KB of RAM.
-pub const RUN_SAMPLES: usize = 10_000;
+/// Samples kept per run. 12 000 samples at 200 Hz is 60 seconds, which
+/// covers a slow quarter-mile pass, braking and the turn-off. Each sample is
+/// 16 bytes, so this buffer takes 192 KB of RAM, and just fits a flash slot
+/// (checked below).
+pub const RUN_SAMPLES: usize = 12_000;
 
 /// Samples kept from before the trigger (1 second).
 pub const PRE_TRIGGER_SAMPLES: usize = SAMPLE_RATE_HZ as usize;

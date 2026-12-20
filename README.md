@@ -66,7 +66,7 @@ runs are not saved. Reflashing does not erase stored runs.
    then arms (green).
 3. Make the pass. A push of over 0.25 g in any horizontal direction, held
    for 80 ms, starts the recording, which keeps the 1 s before launch and
-   the 39 s after. Braking, cornering and reversing count as pushes too, so
+   the 59 s after. Braking, cornering and reversing count as pushes too, so
    arm it at the line rather than in the pits, or press Restart board in
    the app once staged. To trigger on forward pushes only, set
    `TRIGGER_MODE` to `ForwardAxis` (then keep X within about 45° of
@@ -90,7 +90,7 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
 - **Monitor**: the board's console, quick commands, and a live readout of
   the horizontal push and forward acceleration against the launch trigger.
 - **Runs**: the runs on the board. Double-click one to download it as CSV
-  (to `runs/` by default) and plot it. A download takes about 20 s.
+  (to `runs/` by default) and plot it. A download takes about 25 s.
 - **Plot**: any of the axes, plus speed, 60 ft and ⅛ mile *estimated* by
   integrating forward acceleration. Tick "Overlay runs" to compare passes;
   the **Runs** checkboxes show or hide each loaded run (here and on the
@@ -149,12 +149,41 @@ pip install pyserial matplotlib
 python3 tools/capture.py /dev/ttyACM0 --plot
 ```
 
-CSV columns: `t_s` (seconds from launch), `ax_g ay_g az_g` (raw, gravity
-included), `gx_dps gy_dps gz_dps`, and `fwd_g` (forward axis with the
-at-rest reading subtracted).
+A run CSV starts with a header of `# key=value` lines in sections, then
+the data:
+
+```
+# acc3l3rator run format=2
+# [config]
+# sample_rate_hz=200
+# [run]
+# run_id=3
+# samples=12000
+# trigger_index=200
+# forward_axis=+x
+# bias_g=-0.0830,0.0500,1.0950
+# gaps=0
+# [data]
+t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,fwd_g
+-1.0000,-0.0684,-0.0146,1.1035,-1.05,0.55,3.34,0.0146
+...
+```
+
+- `[config]`: the firmware settings the run was **recorded** with, stored
+  with the run, so reflashing with other settings doesn't change them.
+- `[run]`: facts about the recording: `trigger_index` is the launch
+  sample, `bias_g` the at-rest reading, `gaps` the count of missed samples.
+- `[data]`: `t_s` (seconds from launch), `ax_g ay_g az_g` (raw, gravity
+  included), `gx_dps gy_dps gz_dps`, and `fwd_g` (forward axis with the
+  at-rest reading subtracted).
+
+Readers ignore keys and sections they don't know, so later firmware can
+add settings. Runs saved before format 2 have one `#` line with no
+sections; the desktop app reads both. Spreadsheets can skip the `#`
+lines as comments.
 
 ## Settings
 
 Everything tunable is in `src/config.rs`: range (±8 g by default), filter,
-sample rate (250 Hz), run length, trigger mode and threshold, and
+sample rate (200 Hz), run length (60 s), trigger mode and threshold, and
 mounting axis.

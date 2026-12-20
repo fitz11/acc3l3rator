@@ -476,24 +476,41 @@ fn dump_run(store: &mut RunStore, run_id: Option<u32>) {
     }
 }
 
+/// Prints the CSV's header: `# key=value` lines in sections, then the
+/// column names that start the data.
+///
+/// - `[config]`: how the firmware was set up when this run was recorded,
+///   taken from the run's own header in flash, not from the firmware
+///   running now.
+/// - `[run]`: facts about this recording.
+/// - `[data]`: the samples follow.
+///
+/// Readers should ignore keys and sections they don't know, so more can be
+/// added. Bump `format` for changes an old reader would get wrong.
 #[inline(never)]
 fn print_csv_header(h: &RunHeader) {
     let per_g = h.accel_lsb_per_g as f32;
     println!("=== BEGIN RUN {}", h.run_id);
+    println!("# acc3l3rator run format=2");
+    println!("# [config]");
+    println!("# sample_rate_hz={}", h.sample_rate_hz);
+    println!("# [run]");
+    println!("# run_id={}", h.run_id);
+    println!("# samples={}", h.sample_count);
+    println!("# trigger_index={}", h.trigger_index);
     println!(
-        "# run_id={} sample_rate_hz={} samples={} trigger_index={} forward_axis={}{} \
-         bias_g={:.4},{:.4},{:.4} gaps={}",
-        h.run_id,
-        h.sample_rate_hz,
-        h.sample_count,
-        h.trigger_index,
+        "# forward_axis={}{}",
         if h.forward_sign < 0 { "-" } else { "+" },
-        h.forward_axis.name(),
+        h.forward_axis.name()
+    );
+    println!(
+        "# bias_g={:.4},{:.4},{:.4}",
         h.bias[0] as f32 / per_g,
         h.bias[1] as f32 / per_g,
         h.bias[2] as f32 / per_g,
-        h.gaps,
     );
+    println!("# gaps={}", h.gaps);
+    println!("# [data]");
     println!("t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,fwd_g");
 }
 
