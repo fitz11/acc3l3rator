@@ -1,5 +1,6 @@
 [package]
 edition      = "2024"
+license      = "MIT"
 name         = "acc3l3rator"
 rust-version = "1.95"
 version      = "0.1.0"

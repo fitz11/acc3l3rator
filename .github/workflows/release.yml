@@ -63,6 +63,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download $env:ESPFLASH_VERSION -R esp-rs/espflash -p espflash-x86_64-pc-windows-msvc.zip -D espflash
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Expand-Archive espflash/espflash-x86_64-pc-windows-msvc.zip -DestinationPath espflash
       - uses: actions/setup-python@v5
         with:
@@ -81,14 +82,22 @@ jobs:
           foreach ($f in "espflash.exe", "VCRUNTIME140.dll", "partitions.csv", "version.txt", "firmware/acc3l3rator.elf") {
             if (-not (Test-Path "dist/acc3l3rator/_internal/$f")) { throw "missing from the bundle: $f" }
           }
-          dist/acc3l3rator/_internal/espflash.exe --version
+          & ./dist/acc3l3rator/_internal/espflash.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Installer
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          choco install innosetup --no-progress -y
-          iscc /DAppVersion=$version installer/acc3l3rator.iss
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc /DAppVersion=$version installer/acc3l3rator.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/release.py sha256 "dist/acc3l3rator-setup-$version.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: installer

@@ -259,11 +259,11 @@ and warns when the connected board's firmware has one.
   copies point to the release page.
 
 **Where releases come from.** `GITHUB_REPO` in `tools/updates.py` names
-the GitHub repo ("owner/repo"). It's empty until the repo exists, and
-until then the app offers only its own firmware. The repo must be public:
+the GitHub repo releases come from: [fitz11/acc3l3rator](https://github.com/fitz11/acc3l3rator/releases).
+It must stay public:
 the app has no token to read a private one.
 
-To try releases and updates before that, make a local feed, which the app
+To try releases and updates without publishing, make a local feed, which the app
 reads the same way as GitHub's:
 
 ```sh
@@ -371,3 +371,7 @@ working. Each run records the settings it was made with (see the CSV's
 
 The gyro range (±500 °/s), the sensor's 44 Hz filter, and the zeroing
 window are fixed in the firmware (`src/settings.rs`, `src/config.rs`).
+
+## License
+
+MIT: see [LICENSE](LICENSE).

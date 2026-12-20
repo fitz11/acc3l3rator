@@ -40,6 +40,8 @@ if not firmware.is_file():
 espflash = os.environ.get("ESPFLASH") or shutil.which("espflash") or str(Path.home() / ".cargo" / "bin" / f"espflash{SUFFIX}")
 if not Path(espflash).is_file():
     raise SystemExit("espflash not found: install it (cargo install espflash), or set ESPFLASH.")
+# PyInstaller reads relative paths from this file's folder, not the working one.
+espflash = str(Path(espflash).resolve())
 
 # PyInstaller copies files under their own names, so the ELF gets its
 # `.elf` name in a staging folder first.

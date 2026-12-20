@@ -1,6 +1,6 @@
 # acc3l3rator: Windows app with firmware updates
 
-Design doc · 2026-12-20 · Status: built, not yet released (no GitHub repo yet). The app, `tools/updates.py`, `tools/release.py`, `installer/acc3l3rator.iss` and `.github/workflows/release.yml` implement it; the README says how to use them. Until the repo exists, `ACC3L3RATOR_RELEASES` points the app at a local feed.
+Design doc · 2026-12-20 · Status: built. The app, `tools/updates.py`, `tools/release.py`, `installer/acc3l3rator.iss` and `.github/workflows/release.yml` implement it; the README says how to use them. Releases go to the public repo fitz11/acc3l3rator; `ACC3L3RATOR_RELEASES` points the app at a local feed for testing.
 
 ## Summary
 
@@ -157,7 +157,7 @@ Most of the work is in `tools/gui.py`; the firmware needs one small addition.
 
 **Open questions**
 
-- [ ] Is the repo public? If it stays private, releases need a separate public repo, because the app cannot hold a token.
+- [x] Is the repo public? **Yes**: fitz11/acc3l3rator (the app has no token, so it must stay public).
 - [x] Do the app and the firmware share one version number, or release separately? **One version**, Cargo.toml's: one tag releases both.
 - [ ] Sign the installer, or accept the SmartScreen prompt for now?
 

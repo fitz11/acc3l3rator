@@ -25,9 +25,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# The GitHub repository releases are published to, as "owner/repo". Empty
-# until the repo exists; ACC3L3RATOR_RELEASES overrides it (see feed_url).
-GITHUB_REPO = ""
+# The GitHub repository releases are published to, as "owner/repo". It must
+# be public: the app has no token. ACC3L3RATOR_RELEASES overrides it (see feed_url).
+GITHUB_REPO = "fitz11/acc3l3rator"
 FEED_ENV = "ACC3L3RATOR_RELEASES"
 
 # The serial protocols this app speaks, oldest and newest. The newest is
