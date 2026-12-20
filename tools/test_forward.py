@@ -58,7 +58,13 @@ def angle_deg(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.degrees(np.arccos(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1))))
 
 
-@pytest.mark.parametrize("yaw, pitch, roll", [(0, 0, 0), (25, 0, 0), (-40, 6, -4), (90, 0, 0), (160, 3, 8)])
+@pytest.mark.parametrize("yaw, pitch, roll", [
+    (0, 0, 0), (25, 0, 0), (-40, 6, -4), (90, 0, 0), (160, 3, 8),
+    # Canted: forward leaves the sensor's x-y plane.
+    (0, 45, 0), (30, 60, 20), (-120, 50, -70),
+    # On its edge (forward along y, z horizontal), standing up (forward along z), upside down.
+    (0, 0, 90), (0, 90, 0), (0, 0, 180),
+])
 def test_recovers_mounting(tmp_path, yaw, pitch, roll):
     path, truth, fwd = write_run(tmp_path, rotation(yaw, pitch, roll))
     run = gui.load_run_csv(path)

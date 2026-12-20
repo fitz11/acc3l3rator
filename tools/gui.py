@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -63,7 +64,9 @@ try:
     matplotlib.use("TkAgg")
     import numpy as np
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+    from matplotlib.colors import to_hex
     from matplotlib.figure import Figure
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
     HAVE_MPL = True
 except ImportError:
@@ -82,13 +85,15 @@ FT_PER_M = 3.28084
 LIVE_SECONDS = 20
 
 NUM = r"([-+]?\d+(?:\.\d+)?)"
+# The horizontal push (what the default trigger watches) is missing from older firmware.
 LIVE_RE = re.compile(
     rf"fwd\s*{NUM} g \| accel x\s*{NUM} y\s*{NUM} z\s*{NUM} g \| gyro x\s*{NUM} y\s*{NUM} z\s*{NUM} dps"
+    rf"(?: \| horiz\s*{NUM} g)?"
 )
 RUN_RE = re.compile(r"run\s+(\d+): ([\d.]+) s after launch, (\d+) Hz, (\d+) gaps \(slot (\d+)\)")
 SLOTS_RE = re.compile(r"(\d+) of (\d+) run slots used")
 STATUS_RE = re.compile(r"Status: (\w+)")
-TRIGGER_RE = re.compile(r"trigger ([\d.]+) g")
+TRIGGER_RE = re.compile(r"trigger ([\d.]+) g(?: (horizontal|forward))?")  # no mode: older firmware, forward
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Emoji and other characters that some Tk builds draw as `\uXXXX`.
 UNDRAWABLE_RE = re.compile(r"[^\t\n\x20-\x7e\xa0-\xff]+ ?")
@@ -120,6 +125,9 @@ STATUS_NAMES = {
     "Saved": "Saved: safe to unplug",
     "SaveFailed": "Save failed",
 }
+DEMO_COLOR = "#6a1b9a"
+DEMO_STATE = "--DEMO--"
+
 STATE_COLORS = {
     "Armed": "#2e7d32",
     "Recording": "#1565c0",
@@ -139,6 +147,7 @@ SERIES = {
     "gz_dps": ("gyro z", "gyro"),
     "speed": ("speed (est.)", "speed"),
 }
+LINE_STYLES = ["-", "--", ":", "-."]  # per series, when colour marks the run
 GROUP_LABELS = {
     "inferred": "inferred forward (g)",
     "accel": "acceleration (g)",
@@ -236,7 +245,7 @@ class Link:
 
         m = LIVE_RE.search(line)
         if m:
-            put(("live", tuple(float(v) for v in m.groups())))
+            put(("live", tuple(None if v is None else float(v) for v in m.groups())))
             return
         m = RUN_RE.search(line)
         if m:
@@ -324,6 +333,8 @@ class Run:
     t_pos: object = None  # t >= 0
     speed_mph: object = None
     dist_ft: object = None
+    color: str = ""  # matplotlib colour ("C3"), the same in every chart while the run is loaded
+    shown: bool = True  # plotted and shown on the Orientation tab
 
 
 # Forward-axis inference.
@@ -387,10 +398,8 @@ def infer_forward(run: Run) -> ForwardFit:
     smooth = np.convolve(along, np.ones(width) / width, mode="same")
 
     off_deg = None
-    axis = run.meta.get("forward_axis", "")
-    if len(axis) == 2 and axis[1] in "xyz":
-        configured = np.zeros(3)
-        configured["xyz".index(axis[1])] = -1.0 if axis[0] == "-" else 1.0
+    configured = configured_forward(run.meta)
+    if configured is not None:
         off_deg = float(np.degrees(np.arccos(np.clip(forward @ configured, -1, 1))))
     tilt_deg = float(np.degrees(np.arccos(min(1.0, abs(up[2])))))
     rotation_dps = 0.0
@@ -428,7 +437,11 @@ def load_run_csv(path: Path) -> Run:
     arr = np.array(rows)
     data = {c: arr[:, i] for i, c in enumerate(cols)}
     name = f"run {meta['run_id']}" if "run_id" in meta else path.stem
-    run = Run(name, path, meta, data)
+    return analyse(Run(name, path, meta, data))
+
+
+def analyse(run: Run) -> Run:
+    """Infers the forward axis and the speed estimate of a freshly read run."""
     try:
         run.forward = infer_forward(run)
     except ValueError as e:
@@ -459,7 +472,35 @@ def derive_speed(run: Run) -> None:
     run.t_pos, run.speed_mph, run.dist_ft = tt, v * MPH_PER_MPS, x * FT_PER_M
 
 
-def run_stats(run: Run) -> str:
+def pack_fields(fields: list[str], width: int | None, first: str = "", sep: str = "   ",
+                indent: int = 4) -> str:
+    """Joins `fields` after `first`, starting a new line (indented by
+    `indent`) rather than splitting a field when a line would pass `width`
+    characters. A field too long for a line of its own wraps at spaces.
+    With no width, everything goes on one line."""
+    if width is None:
+        return first + sep.join(fields)
+    pad = " " * indent
+    lines, line, fresh = [], first, True
+    for field in fields:
+        if not fresh and len(line) + len(sep) + len(field) <= width:
+            line += sep + field
+            continue
+        if not fresh:
+            lines.append(line)
+            line = pad
+        line += field
+        fresh = False
+        if len(line) > width:
+            *done, line = textwrap.wrap(line, width, subsequent_indent=pad + "  ", break_long_words=False)
+            lines.extend(done)
+    lines.append(line)
+    return "\n".join(lines)
+
+
+def run_stats(run: Run, width: int | None = None) -> str:
+    """The run's headline numbers and its forward-axis fit, wrapped to
+    `width` characters if given."""
     d = run.data
     parts = []
     t_all = d["t_s"]
@@ -490,14 +531,165 @@ def run_stats(run: Run) -> str:
     gaps = run.meta.get("gaps")
     if gaps and gaps != "0":
         parts.append(f"WARNING: {gaps} missed-sample gaps")
-    lines = [f"{run.name}:  " + "   ·   ".join(parts)]
+    lines = [pack_fields(parts, width, first=f"{run.name}:  ", sep="   ·   ")]
     f = run.forward
     if f is not None:
-        note = "" if f.confident else f"\n    not relied on: {f.doubt} Speed uses the configured axis."
-        lines.append(f"    {f.describe()}, sensor tilted {f.tilt_deg:.0f}° from level{note}")
+        fields = f.describe().split(", ") + [f"sensor tilted {f.tilt_deg:.0f}° from level"]
+        lines.append(pack_fields(fields, width, first="    ", sep=", "))
+        if not f.confident:
+            lines.append(pack_fields([f"not relied on: {f.doubt} Speed uses the configured axis."],
+                                     width, first="    "))
     elif run.forward_error:
-        lines.append(f"    forward axis not inferred: {run.forward_error}")
+        lines.append(pack_fields([f"forward axis not inferred: {run.forward_error}"], width, first="    "))
     return "\n".join(lines)
+
+
+def configured_forward(meta: dict):
+    """The firmware's configured forward axis (`forward_axis=+x`) as a unit
+    vector in sensor axes, or None."""
+    axis = meta.get("forward_axis", "")
+    if len(axis) != 2 or axis[0] not in "+-" or axis[1] not in "xyz":
+        return None
+    v = np.zeros(3)
+    v["xyz".index(axis[1])] = -1.0 if axis[0] == "-" else 1.0
+    return v
+
+
+def heading_deg(vector) -> float:
+    """Direction of `vector` in the sensor's x-y plane, in degrees from +x
+    towards +y."""
+    return float(np.degrees(np.arctan2(vector[1], vector[0])))
+
+
+def elevation_deg(vector) -> float:
+    """How far `vector` (a unit vector) leaves the sensor's x-y plane,
+    towards +z: non-zero when the board is canted."""
+    return float(np.degrees(np.arcsin(np.clip(vector[2], -1, 1))))
+
+
+def orientation_summary(runs: list[Run], width: int | None = None) -> str:
+    """One entry per run: where its inferred forward axis points in the
+    sensor's axes, then how far apart the trusted runs are. Wrapped to
+    `width` characters if given."""
+    name_w = max((len(r.name) for r in runs), default=0)
+    # Continuation lines line up under the first field, unless the names
+    # take too much of the width.
+    indent = name_w + 2 if width is None or name_w + 2 <= width // 3 else 4
+    lines = []
+    for r in runs:
+        first = f"{r.name:<{name_w}}  "
+        f = r.forward
+        if f is None:
+            lines.append(pack_fields([f"not inferred: {r.forward_error}"], width, first, indent=indent))
+            continue
+        fx, fy, fz = f.vector
+        fields = [f"forward {fx:+.2f}x {fy:+.2f}y {fz:+.2f}z",  # round() first: no "-0°"
+                  f"heading {round(heading_deg(f.vector)):+4d}° from +x",
+                  f"elevation {round(elevation_deg(f.vector)):+3d}°", f"tilt {f.tilt_deg:2.0f}°"]
+        if f.off_deg is not None:
+            fields.append(f"{f.off_deg:3.0f}° off configured {r.meta.get('forward_axis')}")
+        fields.append(f"fit {f.fit:.0%}")
+        if not f.confident:
+            fields.append(f"UNRELIABLE: {f.doubt}")
+        lines.append(pack_fields(fields, width, first, indent=indent))
+    trusted = [r for r in runs if r.forward is not None and r.forward.confident]
+    if len(trusted) >= 2:
+        worst, pair = -1.0, ("", "")
+        for i, a in enumerate(trusted):
+            for b in trusted[i + 1:]:
+                ang = float(np.degrees(np.arccos(np.clip(a.forward.vector @ b.forward.vector, -1, 1))))
+                if ang > worst:
+                    worst, pair = ang, (a.name, b.name)
+        lines.append(pack_fields([f"Trusted runs agree within {worst:.0f}° (widest: {pair[0]} vs {pair[1]}).",
+                                  "Runs from the same mounting should agree within a few degrees."],
+                                 width, sep=" ", indent=0))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Demo runs: synthetic passes, to try the plots without a board
+
+
+def mounting(yaw_deg: float, pitch_deg: float, roll_deg: float):
+    """Sensor axes expressed in car axes (car: x forward, y left, z up). A
+    car-axes vector v reads as `v @ mounting(...)` on the sensor."""
+    y, p, r = np.radians([yaw_deg, pitch_deg, roll_deg])
+    rz = np.array([[np.cos(y), -np.sin(y), 0], [np.sin(y), np.cos(y), 0], [0, 0, 1]])
+    ry = np.array([[np.cos(p), 0, np.sin(p)], [0, 1, 0], [-np.sin(p), 0, np.cos(p)]])
+    rx = np.array([[1, 0, 0], [0, np.cos(r), -np.sin(r)], [0, np.sin(r), np.cos(r)]])
+    return rz @ ry @ rx
+
+
+# name, (yaw, pitch, roll) of the board in the car, launch g, loose mount
+DEMO_RUNS = [
+    ("demo 1 · square", (0, 0, 0), 1.00, False),
+    ("demo 2 · askew", (28, 4, -6), 1.05, False),
+    ("demo 3 · backwards", (172, -3, 5), 0.95, False),
+    ("demo 4 · loose", (-15, 2, 0), 0.90, True),
+    ("demo 5 · canted", (20, 50, 0), 1.00, False),
+]
+DEMO_RATE = 250
+
+
+def demo_pass(t, launch_g: float):
+    """Forward and sideways acceleration (g) of a pass: launch, three gear
+    changes, lift at the stripe, braking, then a slow turn-off and a stop."""
+    a = np.where(t >= 0, launch_g * (1 - np.exp(-t / 0.12)) * np.exp(-t / 9.0), 0.0)
+    for shift in (1.6, 3.4, 5.9):
+        a = np.where((t > shift) & (t < shift + 0.25), 0.2 * a, a)
+    a = np.where(t > 11.0, -0.12, a)  # off the throttle: drag and engine braking
+    a = np.where((t > 12.5) & (t < 19.0), -0.6, a)  # brakes
+    a = np.where(t >= 19.0, -0.15, a)  # rolling to the turn-off
+    v = np.cumsum(a) / DEMO_RATE
+    stopped = (t > 12) & (v <= 0)
+    if stopped.any():
+        a = np.where(t >= t[np.argmax(stopped)], 0.0, a)
+    turn = (t > 20) & (t < 26)
+    side = np.where(turn, 0.35 * np.sin(np.pi * (t - 20) / 6), 0.0)
+    return a, side, turn
+
+
+def demo_run(name: str, angles, launch_g: float, loose: bool, seed: int) -> Run:
+    """A synthetic run in the logger's format: the board mounted at `angles`
+    (yaw, pitch, roll) in the car, configured with +x as forward."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(-DEMO_RATE, 39 * DEMO_RATE) / DEMO_RATE
+    fwd, side, turn = demo_pass(t, launch_g)
+    moving = (t >= 0) & (np.abs(fwd) + np.abs(side) > 0)
+    rot = mounting(*angles)
+
+    car_rate = np.zeros((len(t), 3))  # rotation rate in car axes (°/s)
+    car_rate[:, 2] = np.where(turn, 25 * np.sin(np.pi * (t - 20) / 6), 0.0)
+    car = np.column_stack([fwd, side, np.ones_like(t)])  # specific force: +1 g up
+    if loose:
+        # The board rocks in pitch on its mount, so gravity leaks into x.
+        wobble = np.where(moving, np.radians(3) * np.sin(2 * np.pi * 3 * t), 0.0)
+        car[:, 0] += np.sin(wobble)
+        car_rate[:, 1] += np.degrees(np.gradient(wobble, t))
+
+    noise = np.where(moving, 0.03, 0.01)[:, None]  # the engine shakes the board
+    accel = car @ rot + rng.normal(0, 1, (len(t), 3)) * noise
+    gyro = car_rate @ rot + rng.normal(0, 0.8, (len(t), 3)) + rng.normal(0, 1.0, 3)
+    rest = accel[t < 0].mean(axis=0)  # what the firmware's zeroing measures
+    data = {
+        "t_s": t,
+        "ax_g": accel[:, 0], "ay_g": accel[:, 1], "az_g": accel[:, 2],
+        "gx_dps": gyro[:, 0], "gy_dps": gyro[:, 1], "gz_dps": gyro[:, 2],
+        "fwd_g": accel[:, 0] - rest[0],  # as the firmware writes it: +x, zeroed
+    }
+    meta = {
+        "run_id": str(seed), "sample_rate_hz": str(DEMO_RATE), "samples": str(len(t)),
+        "trigger_index": str(DEMO_RATE), "forward_axis": "+x", "gaps": "0",
+        "bias_g": ",".join(f"{v:.4f}" for v in rest), "demo": "1",
+    }
+    return analyse(Run(name, Path(f"<{name}>"), meta, data))
+
+
+def demo_runs() -> list[Run]:
+    runs = [demo_run(name, angles, g, loose, seed=i + 1) for i, (name, angles, g, loose) in enumerate(DEMO_RUNS)]
+    for i, run in enumerate(runs):
+        run.color = f"C{i}"
+    return runs
 
 
 def unique_path(folder: Path, stem: str, content: str) -> Path:
@@ -514,6 +706,93 @@ def unique_path(folder: Path, stem: str, content: str) -> Path:
         except OSError:
             pass
         n += 1
+
+
+def draw_orientation(fig, runs: list[Run]) -> None:
+    """Each run's inferred forward axis against the sensor's x, y and z: in
+    3D, and seen from above the board, in each run's colour."""
+    fig.clear()
+    fitted = [(r.color or f"C{i}", r) for i, r in enumerate(runs) if r.forward is not None]
+    if not fitted:
+        ax = fig.add_subplot()
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "Download a run, open a CSV, or press Demo runs to see how the board sat."
+                if not runs else "None of the loaded runs has an inferred forward axis.",
+                ha="center", va="center", color="#888888")
+        return
+    configured = {}
+    for r in runs:
+        v = configured_forward(r.meta)
+        if v is not None:
+            configured[r.meta["forward_axis"]] = v
+    gs = fig.add_gridspec(1, 2, width_ratios=(1.2, 1))
+    _draw_orientation_3d(fig.add_subplot(gs[0], projection="3d"), fitted, configured)
+    _draw_orientation_top(fig.add_subplot(gs[1]), fitted, configured)
+
+
+def _draw_orientation_3d(ax, fitted, configured) -> None:
+    # The board, flat in its own x-y plane, so which way up it sat reads at a glance.
+    board = [[(-0.55, -0.4, 0), (0.55, -0.4, 0), (0.55, 0.4, 0), (-0.55, 0.4, 0)]]
+    ax.add_collection3d(Poly3DCollection(board, facecolor="#2e7d32", alpha=0.10, edgecolor="#2e7d32", lw=0.8))
+    for i, name in enumerate("xyz"):
+        e = np.zeros(3)
+        e[i] = 1.0
+        ax.plot(*np.column_stack([-e, e]), color="#cccccc", lw=0.8)
+        ax.quiver(0, 0, 0, *(1.1 * e), color="#444444", lw=1, arrow_length_ratio=0.08)
+        ax.text(*(1.25 * e), f"+{name}", color="#444444", fontsize=10, ha="center", va="center")
+    for color, r in fitted:
+        f = r.forward
+        ax.quiver(0, 0, 0, *f.vector, color=color, lw=2.4,
+                  linestyles="solid" if f.confident else "dashed", arrow_length_ratio=0.12)
+        up = f.gravity / np.linalg.norm(f.gravity)
+        ax.quiver(0, 0, 0, *(0.7 * up), color=color, lw=1.2, linestyles="dotted", arrow_length_ratio=0.15)
+    for v in configured.values():  # last, so it shows over a run pointing the same way
+        ax.quiver(0, 0, 0, *v, color="#555555", lw=1.2, linestyles="dashed", arrow_length_ratio=0.1)
+    lim = 1.2
+    ax.set(xlim=(-lim, lim), ylim=(-lim, lim), zlim=(-lim, lim))
+    ax.set_box_aspect((1, 1, 1), zoom=1.4)
+    ax.set_axis_off()
+    ax.view_init(elev=22, azim=-58)
+    ax.set_title("Sensor axes in 3D", fontsize=10)
+    ax.text2D(0.0, 0.0, "thick: forward    dotted: up (gravity before launch)    grey dashed: configured forward",
+              transform=ax.transAxes, fontsize=8, color="#666666")
+
+
+def _draw_orientation_top(ax, fitted, configured) -> None:
+    ring = np.linspace(0, 2 * np.pi, 181)
+    ax.plot(np.cos(ring), np.sin(ring), color="#dddddd", lw=0.8)
+    for deg in range(0, 360, 30):
+        a = np.radians(deg)
+        ax.plot([0.94 * np.cos(a), np.cos(a)], [0.94 * np.sin(a), np.sin(a)], color="#bbbbbb", lw=0.8)
+    ax.plot([-1, 1], [0, 0], color="#dddddd", lw=0.6)
+    ax.plot([0, 0], [-1, 1], color="#dddddd", lw=0.6)
+    for x, y, text in ((1.14, 0, "+x"), (0, 1.12, "+y"), (-1.14, 0, "-x"), (0, -1.12, "-y")):
+        ax.text(x, y, text, ha="center", va="center", fontsize=10, color="#444444")
+
+    def arrow(v, color, ls, lw):
+        if np.hypot(v[0], v[1]) > 0.03:  # pointing along z: nothing to draw in this plane
+            ax.annotate("", xy=(v[0], v[1]), xytext=(0, 0), arrowprops=dict(
+                arrowstyle="-|>", color=color, lw=lw, ls=ls, shrinkA=0, shrinkB=0, mutation_scale=14))
+
+    for color, r in fitted:
+        f = r.forward
+        ls = "-" if f.confident else "--"
+        arrow(f.vector, color, ls, 2.2)
+        label = f"{r.name}: {round(heading_deg(f.vector)):+d}°"
+        elev = elevation_deg(f.vector)
+        if abs(elev) >= 10:  # canted: the arrow here is shortened, the 3D view shows it whole
+            label += f", {elev:+.0f}° out of plane"
+        if not f.confident:
+            label += ", unreliable"
+        ax.plot([], [], color=color, ls=ls, lw=2.2, label=label)
+    for name, v in configured.items():  # last, so it shows over a run pointing the same way
+        arrow(v, "#555555", "--", 1.2)
+        ax.plot([], [], color="#555555", ls="--", lw=1.2, label=f"configured forward ({name})")
+    ax.set_aspect("equal")
+    ax.set(xlim=(-1.3, 1.3), ylim=(-1.3, 1.3))
+    ax.set_axis_off()
+    ax.set_title("Seen from the +z side (heading from +x)", fontsize=10)
+    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False)
 
 
 # ---------------------------------------------------------------------------
@@ -535,12 +814,17 @@ class App(tk.Tk):
         self.live = deque(maxlen=LIVE_SECONDS * 10)
         self.live_dirty = False
         self.trigger_g = 0.25
+        self.trigger_mode: str | None = None  # "horizontal" or "forward", once the board says
         self.pending_dump: dict | None = None
         self.downloaded: dict[int, Path] = {}
         self.runs: list[Run] = []
         self.flash_proc: subprocess.Popen | None = None
         self.last_sent = ""
         self.link_widgets: list[ttk.Widget] = []
+        self.board_state = "not connected"  # the board's real state, shown unless in demo mode
+        self.pre_demo_runs: list[Run] = []  # the runs loaded before demo mode, given back after
+        self.run_pickers: list[ttk.Frame] = []  # one per tab, each with a checkbox per run
+        self.run_vars: list[tk.BooleanVar] = []
 
         self._style()
         self._build_topbar()
@@ -549,6 +833,7 @@ class App(tk.Tk):
         self._build_monitor()
         self._build_runs()
         self._build_plot()
+        self._build_orientation()
         self._build_flash()
         self.status_var = tk.StringVar(value="Pick the board's port and press Connect.")
         ttk.Label(self, textvariable=self.status_var, style="Hint.TLabel").pack(
@@ -577,6 +862,11 @@ class App(tk.Tk):
         style.configure("Hint.TLabel", foreground="#666666")
         style.configure("State.TLabel", font=self.font_state, padding=(10, 3))
         style.configure("Danger.TButton", foreground="#b00020")
+        # Demo Mode is a toggle: a plain button when off, filled when on.
+        style.configure("DemoOn.TButton", background=DEMO_COLOR, foreground="white",
+                        lightcolor=DEMO_COLOR, darkcolor=DEMO_COLOR, bordercolor=DEMO_COLOR)
+        style.map("DemoOn.TButton", background=[("pressed", "#4a148c"), ("active", "#7b1fa2")],
+                  foreground=[("disabled", "#dddddd")])
 
     # -- top bar --------------------------------------------------------------
 
@@ -593,6 +883,10 @@ class App(tk.Tk):
         b = ttk.Button(bar, text="Restart board (re-arm)", command=self.restart_board)
         b.pack(side="left", padx=4)
         self.link_widgets.append(b)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+        self.demo_on = False
+        self.demo_btn = ttk.Button(bar, text="Demo Mode", command=self.toggle_demo)
+        self.demo_btn.pack(side="left")
 
         self.state_var = tk.StringVar(value="not connected")
         self.state_label = ttk.Label(bar, textvariable=self.state_var, style="State.TLabel")
@@ -680,6 +974,16 @@ class App(tk.Tk):
             self.console_note("Restarting the board: it zeroes, then arms for a new run.")
 
     def set_state(self, text: str) -> None:
+        self.board_state = text
+        self._show_state()
+
+    def _show_state(self) -> None:
+        """Shows the board's state, or DEMO over it while in demo mode."""
+        if self.demo_on:
+            self.state_var.set(DEMO_STATE)
+            self.state_label.configure(foreground=DEMO_COLOR)
+            return
+        text = self.board_state
         self.state_var.set(text)
         color = next((c for k, c in STATE_COLORS.items() if text.startswith(k)), None)
         if color is None:
@@ -699,6 +1003,7 @@ class App(tk.Tk):
         m = TRIGGER_RE.search(line)
         if m:
             self.trigger_g = float(m.group(1))
+            self.trigger_mode = m.group(2) or "forward"
         if line.startswith("Live readout"):
             self.live_on = line.rstrip(".").endswith("on")
             self.live_btn.configure(text="Stop live readout" if self.live_on else "Start live readout")
@@ -754,9 +1059,10 @@ class App(tk.Tk):
         right.columnconfigure(0, weight=1)
         right.rowconfigure(3, weight=1)
         self.fwd_var = tk.StringVar(value="- g")
-        ttk.Label(right, text="forward").grid(row=0, column=0, sticky="w")
+        self.big_label_var = tk.StringVar(value="forward")
+        ttk.Label(right, textvariable=self.big_label_var).grid(row=0, column=0, sticky="w")
         ttk.Label(right, textvariable=self.fwd_var, font=self.font_big).grid(row=1, column=0, sticky="w")
-        self.axes_var = tk.StringVar(value="accel  x -   y -   z -  g\ngyro   x -   y -   z -  °/s")
+        self.axes_var = tk.StringVar(value="accel  x -   y -   z -  g\ngyro   x -   y -   z -  °/s\n")
         ttk.Label(right, textvariable=self.axes_var, font=self.font_mono).grid(
             row=2, column=0, sticky="w", pady=(4, 8)
         )
@@ -808,21 +1114,27 @@ class App(tk.Tk):
     def _draw_live(self) -> None:
         ax = self.live_ax
         ax.clear()
-        # Forward only: it is what triggers a run, and the other axes (z sits
-        # at 1 g) would stretch the scale until it looks flat.
+        # Forward and the horizontal push only: one of them triggers a run,
+        # and the raw axes (z sits at 1 g) would stretch the scale flat.
         limit = max(0.5, self.trigger_g * 2)
+        horizontal = self.trigger_is_horizontal
         if self.live:
             t0 = self.live[-1][0]
             t = [s[0] - t0 for s in self.live]
             fwd = [s[1] for s in self.live]
-            ax.plot(t, fwd, color="#1565c0", lw=1.4, label="forward")
+            ax.plot(t, fwd, color="#1565c0", lw=1.4 if not horizontal else 0.9, label="forward")
             limit = max(limit, max(abs(v) for v in fwd) * 1.15)
-        ax.axhline(self.trigger_g, color="#2e7d32", ls="--", lw=0.8, label="launch trigger")
+            pts = [(ti, s[5]) for ti, s in zip(t, self.live) if s[5] is not None]
+            if pts:
+                ax.plot(*zip(*pts), color="#e65100", lw=1.4 if horizontal else 0.9, label="horizontal push")
+                limit = max(limit, max(v for _t, v in pts) * 1.15)
+        ax.axhline(self.trigger_g, color="#2e7d32", ls="--", lw=0.8,
+                   label=f"launch trigger ({'horizontal push' if horizontal else 'forward'})")
         ax.axhline(0, color="#999999", lw=0.5)
         ax.set_xlim(-LIVE_SECONDS, 0)
         ax.set_ylim(-limit, limit)
         ax.set_xlabel("seconds ago", fontsize=8)
-        ax.set_ylabel("forward (g)", fontsize=8)
+        ax.set_ylabel("g", fontsize=8)
         ax.tick_params(labelsize=8)
         ax.grid(alpha=0.25)
         if self.live:
@@ -832,14 +1144,25 @@ class App(tk.Tk):
                     ha="center", va="center", color="#888888", fontsize=9)
         self.live_canvas.draw_idle()
 
+    @property
+    def trigger_is_horizontal(self) -> bool:
+        """Whether the board triggers on the horizontal push: it says so, or
+        it reports that push without saying (the newer firmware's default)."""
+        if self.trigger_mode is not None:
+            return self.trigger_mode == "horizontal"
+        return any(s[5] is not None for s in self.live)
+
     def on_live(self, v: tuple) -> None:
-        fwd, ax_, ay, az, gx, gy, gz = v
-        self.fwd_var.set(f"{fwd:+.3f} g")
+        fwd, ax_, ay, az, gx, gy, gz, horiz = v
+        self.live.append((time.monotonic(), fwd, ax_, ay, az, horiz))
+        big = horiz if horiz is not None and self.trigger_is_horizontal else None
+        self.big_label_var.set("horizontal push (trigger)" if big is not None else "forward")
+        self.fwd_var.set(f"{big:.3f} g" if big is not None else f"{fwd:+.3f} g")
+        third = f"fwd    {fwd:+.3f} g" + (f"   horizontal {horiz:.3f} g" if horiz is not None else "")
         self.axes_var.set(
             f"accel  x {ax_:+.3f}  y {ay:+.3f}  z {az:+.3f}  g\n"
-            f"gyro   x {gx:+6.1f}  y {gy:+6.1f}  z {gz:+6.1f}  °/s"
+            f"gyro   x {gx:+6.1f}  y {gy:+6.1f}  z {gz:+6.1f}  °/s\n" + third
         )
-        self.live.append((time.monotonic(), fwd, ax_, ay, az))
         self.live_dirty = True
         if not self.live_on:
             self.live_on = True
@@ -992,11 +1315,12 @@ class App(tk.Tk):
     def _build_plot(self) -> None:
         tab = ttk.Frame(self.nb, padding=8)
         self.nb.add(tab, text="Plot")
+        self.plot_tab = tab
         if not HAVE_MPL:
             ttk.Label(tab, text="Plotting needs matplotlib: pip install matplotlib").pack(pady=40)
             return
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(2, weight=1)
+        tab.rowconfigure(3, weight=1)
 
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, sticky="ew")
@@ -1025,9 +1349,10 @@ class App(tk.Tk):
             v = tk.BooleanVar(value=key in defaults)
             ttk.Checkbutton(pick, text=label, variable=v, command=self.redraw_plot).pack(side="left", padx=2)
             self.series_vars[key] = v
+        self._add_run_picker(tab, row=2)
 
         frame = ttk.Frame(tab)
-        frame.grid(row=2, column=0, sticky="nsew")
+        frame.grid(row=3, column=0, sticky="nsew")
         self.fig = Figure(figsize=(8, 5), dpi=100, layout="constrained")
         self.canvas = FigureCanvasTkAgg(self.fig, master=frame)
         self.toolbar = NavigationToolbar2Tk(self.canvas, frame, pack_toolbar=False)
@@ -1035,14 +1360,16 @@ class App(tk.Tk):
 
         self.stats_var = tk.StringVar(value="")
         ttk.Label(tab, textvariable=self.stats_var, font=self.font_mono, justify="left").grid(
-            row=3, column=0, sticky="w", pady=(6, 0)
+            row=4, column=0, sticky="w", pady=(6, 0)
         )
-        ttk.Label(
+        self.plot_hint = ttk.Label(
             tab,
             text="Speed, 60 ft and 1/8 mile are estimates from integrating forward acceleration; "
             "small errors add up over a run.",
-            style="Hint.TLabel",
-        ).grid(row=4, column=0, sticky="w")
+            style="Hint.TLabel", justify="left",
+        )
+        self.plot_hint.grid(row=5, column=0, sticky="w")
+        tab.bind("<Configure>", lambda _e: self._rewrap(), add="+")
         self.redraw_plot()
 
     def _view_mode(self, mode: str) -> None:
@@ -1069,6 +1396,7 @@ class App(tk.Tk):
         except (OSError, ValueError) as e:
             messagebox.showerror("Can't open run", str(e))
             return
+        self.leave_demo(redraw=False)
         if overlay is None:
             overlay = self.overlay_var.get()
         if not overlay:
@@ -1077,13 +1405,119 @@ class App(tk.Tk):
         names = [r.name for r in self.runs]
         if names.count(run.name) > 1:
             run.name = path.stem
-        self.redraw_plot()
+        self.runs_changed()
         if switch:
-            self.nb.select(2)
+            self.nb.select(self.plot_tab)
+
+    def toggle_demo(self) -> None:
+        if self.demo_on:
+            self.leave_demo()
+            self.status("Left demo mode.")
+        else:
+            self.enter_demo()
+
+    def enter_demo(self) -> None:
+        """Puts synthetic runs in place of the loaded ones: the same pass with
+        the board mounted square, askew, backwards and loose."""
+        if not HAVE_MPL:
+            self.status("Demo mode needs matplotlib: pip install matplotlib")
+            return
+        self.pre_demo_runs, self.runs = self.runs, demo_runs()
+        self._set_demo(True)
+        self.runs_changed()
+        self.nb.select(self.plot_tab)
+        self.status("Demo mode: synthetic runs, not real data. The Orientation tab shows how each board "
+                    "was mounted. Press Demo Mode again to go back to your runs.")
+
+    def leave_demo(self, redraw: bool = True) -> None:
+        """Gives back the runs that were loaded before demo mode."""
+        if not self.demo_on:
+            return
+        self.runs, self.pre_demo_runs = self.pre_demo_runs, []
+        self._set_demo(False)
+        if redraw:
+            self.runs_changed()
+
+    def _set_demo(self, on: bool) -> None:
+        self.demo_on = on
+        self.demo_btn.configure(style="DemoOn.TButton" if on else "TButton")
+        self._show_state()
 
     def _clear_plot(self) -> None:
+        self.leave_demo(redraw=False)
         self.runs.clear()
+        self.runs_changed()
+
+    def runs_changed(self) -> None:
+        """After runs are added or removed: colours, run pickers, charts."""
+        used = {r.color for r in self.runs}
+        for r in self.runs:
+            if not r.color:
+                r.color = next((c for c in (f"C{i}" for i in range(10)) if c not in used), "C9")
+                used.add(r.color)
+        self._rebuild_run_pickers()
         self.redraw_plot()
+        self.redraw_orientation()
+
+    @property
+    def shown_runs(self) -> list[Run]:
+        return [r for r in self.runs if r.shown]
+
+    def _add_run_picker(self, tab, row: int) -> None:
+        frame = ttk.Frame(tab)
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        self.run_pickers.append(frame)
+
+    def _rebuild_run_pickers(self) -> None:
+        """A checkbox per loaded run, in its colour, on both tabs that show
+        runs. The two tabs share one variable per run, so they stay in step."""
+        self.run_vars = []
+        for r in self.runs:
+            v = tk.BooleanVar(value=r.shown)
+            v.trace_add("write", lambda *_a, r=r, v=v: self._show_run(r, v.get()))
+            self.run_vars.append(v)
+        bg = ttk.Style(self).lookup("TFrame", "background")
+        per_row = 6
+        for frame in self.run_pickers:
+            for w in frame.winfo_children():
+                w.destroy()
+            if not self.runs:
+                continue
+            ttk.Label(frame, text="Runs:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+            for i, (r, v) in enumerate(zip(self.runs, self.run_vars)):
+                item = ttk.Frame(frame)
+                item.grid(row=i // per_row, column=1 + i % per_row, sticky="w", padx=(0, 10))
+                tk.Label(item, text="■", fg=to_hex(r.color), bg=bg).pack(side="left")
+                ttk.Checkbutton(item, text=r.name, variable=v).pack(side="left")
+            if len(self.runs) > 1:
+                buttons = ttk.Frame(frame)
+                buttons.grid(row=0, column=2 + per_row, sticky="e", padx=(6, 0))
+                frame.columnconfigure(1 + per_row, weight=1)
+                ttk.Button(buttons, text="All", width=5, command=lambda: self._show_all(True)).pack(side="left")
+                ttk.Button(buttons, text="None", width=5,
+                           command=lambda: self._show_all(False)).pack(side="left", padx=(4, 0))
+
+    def _show_run(self, run: Run, shown: bool) -> None:
+        if run.shown != shown:
+            run.shown = shown
+            self.redraw_plot()
+            self.redraw_orientation()
+
+    def _show_all(self, shown: bool) -> None:
+        for r in self.runs:
+            r.shown = shown
+        for v in self.run_vars:
+            v.set(shown)  # its trace sees nothing changed, so no redraw per run
+        self.redraw_plot()
+        self.redraw_orientation()
+
+    @staticmethod
+    def _all_hidden_note(fig) -> None:
+        fig.clear()
+        ax = fig.add_subplot()
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "All runs are hidden. Tick one under Runs above.",
+                ha="center", va="center", color="#888888")
 
     def redraw_plot(self) -> None:
         if not HAVE_MPL:
@@ -1093,19 +1527,25 @@ class App(tk.Tk):
         groups: dict[str, list[str]] = {}
         for k in chosen:
             groups.setdefault(SERIES[k][1], []).append(k)
-        if not self.runs or not groups:
-            ax = self.fig.add_subplot()
-            ax.set_axis_off()
-            ax.text(0.5, 0.5, "Download a run, or open a CSV, to plot it." if not self.runs
-                    else "Pick something to plot above.", ha="center", va="center", color="#888888")
+        runs = self.shown_runs
+        if not runs or not groups:
+            if self.runs and not runs:
+                self._all_hidden_note(self.fig)
+            else:
+                ax = self.fig.add_subplot()
+                ax.set_axis_off()
+                ax.text(0.5, 0.5, "Download a run, open a CSV, or turn on Demo Mode, to plot it."
+                        if not self.runs else "Pick something to plot above.",
+                        ha="center", va="center", color="#888888")
             self.stats_var.set("")
             self.canvas.draw_idle()
             return
         axes = self.fig.subplots(len(groups), 1, sharex=True, squeeze=False)[:, 0]
-        many = len(self.runs) > 1
+        # With several runs, colour says which run and line style which series.
+        many = len(runs) > 1
         for ax, (group, keys) in zip(axes, groups.items()):
-            for run in self.runs:
-                for k in keys:
+            for run in runs:
+                for n, k in enumerate(keys):
                     if k == "inferred":
                         self._plot_inferred(ax, run, many)
                         continue
@@ -1118,10 +1558,12 @@ class App(tk.Tk):
                     else:
                         continue
                     label = SERIES[k][0]
-                    if many:
-                        label = f"{run.name} · {label}"
                     width = 1.1 if k in ("fwd_g", "speed") else 0.7
-                    ax.plot(x, y, lw=width, label=label)
+                    if many:
+                        ax.plot(x, y, lw=width, label=f"{run.name} · {label}", color=run.color,
+                                ls=LINE_STYLES[n % len(LINE_STYLES)])
+                    else:
+                        ax.plot(x, y, lw=width, label=label)
             ax.axvline(0, color="#999999", ls="--", lw=0.7)
             ax.axhline(0, color="#bbbbbb", lw=0.5)
             ax.set_ylabel(GROUP_LABELS[group])
@@ -1129,15 +1571,40 @@ class App(tk.Tk):
             if ax.lines:
                 ax.legend(fontsize=8, loc="upper right")
             elif group == "inferred":
-                why = "; ".join(f"{r.name}: {r.forward_error}" for r in self.runs if r.forward_error)
+                why = "; ".join(f"{r.name}: {r.forward_error}" for r in runs if r.forward_error)
                 ax.text(0.5, 0.5, f"Can't infer the forward axis ({why})." if why else "",
                         transform=ax.transAxes, ha="center", va="center", color="#888888", fontsize=9)
         axes[-1].set_xlabel("time from launch (s)")
-        title = ", ".join(r.name for r in self.runs)
+        title = ", ".join(r.name for r in runs)
         axes[0].set_title(title, fontsize=10, loc="left")
         self.canvas.draw_idle()
         self.toolbar.update()
-        self.stats_var.set("\n".join(run_stats(r) for r in self.runs))
+        self._set_stats_text()
+
+    def _text_width(self, tab) -> int | None:
+        """How many characters of the monospaced text fit across `tab`, or
+        None before it has a size."""
+        px = tab.winfo_width()
+        if px <= 1:
+            return None
+        return max(40, (px - 24) // max(1, self.font_mono.measure("0")))
+
+    def _set_stats_text(self) -> None:
+        width = self._text_width(self.plot_tab)
+        self.stats_var.set("\n".join(run_stats(r, width) for r in self.shown_runs))
+
+    def _set_orient_text(self) -> None:
+        self.orient_var.set(orientation_summary(self.shown_runs, self._text_width(self.orient_tab)))
+
+    def _rewrap(self) -> None:
+        """Fits the text under the charts to the window's width again."""
+        if not HAVE_MPL:
+            return
+        for tab, hint in ((self.plot_tab, self.plot_hint), (self.orient_tab, self.orient_hint)):
+            if tab.winfo_width() > 1:
+                hint.configure(wraplength=max(200, tab.winfo_width() - 24))
+        self._set_stats_text()
+        self._set_orient_text()
 
     @staticmethod
     def _plot_inferred(ax, run: Run, many: bool) -> None:
@@ -1148,7 +1615,7 @@ class App(tk.Tk):
             return
         t = run.data["t_s"]
         if many:
-            ax.plot(t, f.smooth, lw=1.1, label=f"{run.name} · inferred forward")
+            ax.plot(t, f.smooth, lw=1.1, color=run.color or None, label=f"{run.name} · inferred forward")
             return
         ax.plot(t, f.accel, color="#9e9e9e", lw=0.5, alpha=0.6, label="raw")
         ax.fill_between(t, f.smooth, 0, where=f.smooth >= 0, interpolate=True,
@@ -1166,6 +1633,49 @@ class App(tk.Tk):
         if not f.confident:
             ax.text(0.01, 0.04, f"Unreliable: {f.doubt}", transform=ax.transAxes,
                     fontsize=8, color="#b00020")
+
+    # -- Orientation tab ------------------------------------------------------
+
+    def _build_orientation(self) -> None:
+        tab = ttk.Frame(self.nb, padding=8)
+        self.nb.add(tab, text="Orientation")
+        self.orient_tab = tab
+        if not HAVE_MPL:
+            ttk.Label(tab, text="This view needs matplotlib: pip install matplotlib").pack(pady=40)
+            return
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(2, weight=1)
+        self.orient_hint = ttk.Label(
+            tab,
+            text="Where each run's inferred forward axis points, in the sensor's own axes. Runs recorded "
+            "with the board in the same place should point the same way; one that doesn't means the "
+            "board moved, or that run's fit is off. A canted board's forward axis leaves the x-y plane, "
+            "so the top view shortens it; the 3D view shows it whole. Drag the 3D view to turn it.",
+            style="Hint.TLabel", wraplength=1100, justify="left",
+        )
+        self.orient_hint.grid(row=0, column=0, sticky="w")
+        tab.bind("<Configure>", lambda _e: self._rewrap(), add="+")
+        self._add_run_picker(tab, row=1)
+        frame = ttk.Frame(tab)
+        frame.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
+        self.orient_fig = Figure(figsize=(8, 5), dpi=100, layout="constrained")
+        self.orient_canvas = FigureCanvasTkAgg(self.orient_fig, master=frame)
+        self.orient_canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.orient_var = tk.StringVar(value="")
+        ttk.Label(tab, textvariable=self.orient_var, font=self.font_mono, justify="left").grid(
+            row=3, column=0, sticky="w", pady=(6, 0)
+        )
+        self.redraw_orientation()
+
+    def redraw_orientation(self) -> None:
+        if not HAVE_MPL:
+            return
+        self._set_orient_text()
+        shown = self.shown_runs
+        draw_orientation(self.orient_fig, shown)
+        if self.runs and not shown:
+            self._all_hidden_note(self.orient_fig)
+        self.orient_canvas.draw_idle()
 
     # -- Flash tab ------------------------------------------------------------
 

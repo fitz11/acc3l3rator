@@ -74,9 +74,32 @@ impl Sample {
     }
 }
 
+/// What counts as a launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerMode {
+    /// A push in any horizontal direction. Works with the board mounted at
+    /// any angle, because "down" is the at-rest reading taken while zeroing.
+    /// Braking, cornering and reversing count too.
+    Horizontal,
+    /// A forward push along the configured forward axis only. Ignores
+    /// braking and reversing, but sees only part of the launch when that
+    /// axis does not point forward.
+    ForwardAxis,
+}
+
+impl TriggerMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            TriggerMode::Horizontal => "horizontal",
+            TriggerMode::ForwardAxis => "forward",
+        }
+    }
+}
+
 /// Settings for launch detection, in raw counts and samples.
 #[derive(Clone, Copy, Debug)]
 pub struct Trigger {
+    pub mode: TriggerMode,
     pub axis: Axis,
     /// `1` or `-1`.
     pub sign: i8,
@@ -90,6 +113,41 @@ impl Trigger {
         let i = self.axis.index();
         self.sign as i32 * (s.accel[i] as i32 - bias[i] as i32)
     }
+
+    /// Whether `s` pushes hard enough to count toward a launch.
+    pub fn pushes(&self, s: &Sample, bias: &[i16; 3]) -> bool {
+        match self.mode {
+            TriggerMode::ForwardAxis => self.forward(s, bias) > self.threshold,
+            TriggerMode::Horizontal => {
+                let t = self.threshold.max(0) as u64;
+                horizontal_sq(&s.accel, bias) > t * t
+            }
+        }
+    }
+}
+
+/// The squared size of the horizontal part of `accel`, in counts², with the
+/// at-rest reading `bias` removed.
+///
+/// At rest the sensor reads +1 g straight up, so `bias` gives the vertical.
+/// For `d = accel - bias`, the horizontal part `h` satisfies
+/// `|d × bias| = |h| |bias|`, so `|h|² = |d × bias|² / |bias|²`. Integer
+/// maths throughout: the ESP32-C3 has no FPU. Returns 0 if `bias` is zero.
+pub fn horizontal_sq(accel: &[i16; 3], bias: &[i16; 3]) -> u64 {
+    let b = bias.map(|v| v as i64);
+    let d = [0, 1, 2].map(|i| accel[i] as i64 - b[i]);
+    // Each component is under 2^33 in size, so its square can pass u64 on
+    // extreme readings: saturate, which still reads as a hard push.
+    let cross = [
+        d[1] * b[2] - d[2] * b[1],
+        d[2] * b[0] - d[0] * b[2],
+        d[0] * b[1] - d[1] * b[0],
+    ];
+    let cross_sq = cross
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.unsigned_abs().saturating_mul(c.unsigned_abs())));
+    let bias_sq = b.iter().map(|v| (v * v) as u64).sum::<u64>();
+    cross_sq.checked_div(bias_sq).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +243,7 @@ impl Recorder {
 
         match self.phase {
             Phase::Armed => {
-                if self.trigger.forward(&s, &self.bias) > self.trigger.threshold {
+                if self.trigger.pushes(&s, &self.bias) {
                     self.above += 1;
                 } else {
                     self.above = 0;

@@ -1,7 +1,7 @@
 //! Settings to adjust for a particular car and mounting.
 
 use crate::mpu6050::{AccelRange, Dlpf, GyroRange, MpuConfig};
-use crate::run::{Axis, Sample};
+use crate::run::{Axis, Sample, TriggerMode};
 
 /// Sensor setup.
 ///
@@ -29,14 +29,28 @@ pub const RUN_SAMPLES: usize = 10_000;
 /// Samples kept from before the trigger (1 second).
 pub const PRE_TRIGGER_SAMPLES: usize = SAMPLE_RATE_HZ as usize;
 
-/// The sensor axis that points toward the front of the car.
+/// The sensor axis that points toward the front of the car. With the
+/// horizontal trigger it only labels the `fwd_g` column and the live
+/// readout; the desktop app works out the real forward direction itself.
 pub const FORWARD_AXIS: Axis = Axis::X;
 
 /// `1` if the forward axis reads positive when the car accelerates forward,
 /// `-1` if the sensor is mounted the other way round.
 pub const FORWARD_SIGN: i8 = 1;
 
-/// Forward acceleration (in g, after zeroing) that counts toward a launch.
+/// What starts a recording.
+///
+/// - `TriggerMode::Horizontal`: a push in any horizontal direction. The
+///   board can be mounted at any angle, canted or not, because zeroing
+///   measures which way is down. Braking, cornering and reversing also
+///   count, so power up (or press Restart) at the line, not in the pits.
+/// - `TriggerMode::ForwardAxis`: only a forward push along `FORWARD_AXIS`.
+///   Ignores braking and reversing, but sees only cos(angle) of the launch
+///   when that axis does not point forward: keep it within about 45°.
+pub const TRIGGER_MODE: TriggerMode = TriggerMode::Horizontal;
+
+/// Acceleration (in g, after zeroing) that counts toward a launch: the
+/// horizontal push, or the forward one, depending on [`TRIGGER_MODE`].
 pub const TRIGGER_THRESHOLD_G: f32 = 0.25;
 
 /// How long the threshold must be held before the run is triggered. It

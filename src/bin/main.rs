@@ -21,7 +21,7 @@ use core::cell::Cell;
 use acc3l3rator::config;
 use acc3l3rator::led::{self, Ws2812};
 use acc3l3rator::mpu6050::{self, Mpu6050};
-use acc3l3rator::run::{Capture, Recorder, RunHeader, Sample, Trigger};
+use acc3l3rator::run::{Capture, Recorder, RunHeader, Sample, Trigger, horizontal_sq};
 use acc3l3rator::status::{Status, StorageHealth};
 use acc3l3rator::storage::{RunStore, SCRATCH_SIZE, StoredRun};
 use critical_section::Mutex;
@@ -241,6 +241,7 @@ async fn sampler(mut sensor: Sensor, buf: &'static mut [Sample; config::RUN_SAMP
     }
 
     let trigger = Trigger {
+        mode: config::TRIGGER_MODE,
         axis: config::FORWARD_AXIS,
         sign: config::FORWARD_SIGN,
         threshold: (config::TRIGGER_THRESHOLD_G * LSB_PER_G) as i32,
@@ -521,8 +522,10 @@ fn print_live() {
     let fwd = config::FORWARD_AXIS.index();
     let fwd_g =
         config::FORWARD_SIGN as f32 * (s.accel[fwd] as i32 - bias[fwd] as i32) as f32 / LSB_PER_G;
+    let horiz_g = horizontal_sq(&s.accel, &bias).isqrt() as f32 / LSB_PER_G;
     println!(
-        "fwd {:+.3} g | accel x {:+.3} y {:+.3} z {:+.3} g | gyro x {:+.1} y {:+.1} z {:+.1} dps",
+        "fwd {:+.3} g | accel x {:+.3} y {:+.3} z {:+.3} g | gyro x {:+.1} y {:+.1} z {:+.1} dps \
+         | horiz {:.3} g",
         fwd_g,
         s.accel[0] as f32 / LSB_PER_G,
         s.accel[1] as f32 / LSB_PER_G,
@@ -530,6 +533,7 @@ fn print_live() {
         s.gyro[0] as f32 / LSB_PER_DPS,
         s.gyro[1] as f32 / LSB_PER_DPS,
         s.gyro[2] as f32 / LSB_PER_DPS,
+        horiz_g,
     );
 }
 
@@ -537,11 +541,12 @@ fn print_live() {
 fn print_status() {
     println!("Status: {:?}, storage: {:?}", get(&STATUS), get(&STORAGE));
     println!(
-        "Sample rate {} Hz, forward axis {}{}, trigger {} g for {} ms.",
+        "Sample rate {} Hz, forward axis {}{}, trigger {} g {} for {} ms.",
         config::SAMPLE_RATE_HZ,
         if config::FORWARD_SIGN < 0 { "-" } else { "+" },
         config::FORWARD_AXIS.name(),
         config::TRIGGER_THRESHOLD_G,
+        config::TRIGGER_MODE.name(),
         config::TRIGGER_HOLD_MS,
     );
 }

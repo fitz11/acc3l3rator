@@ -57,12 +57,20 @@ runs are not saved. Reflashing does not erase stored runs.
 
 ## At the track
 
-1. Mount the board rigidly with the sensor's X axis pointing forward, or
-   change `FORWARD_AXIS` / `FORWARD_SIGN` in `src/config.rs`.
-2. Power it from a USB power bank with the car level and still. It zeroes
-   for 1 second (yellow), then arms (green).
-3. Make the pass. A sustained push over 0.25 g starts the recording, which
-   keeps the 1 s before launch and the 39 s after.
+1. Mount the board rigidly, at any angle. Pointing the sensor's X axis
+   forward (or setting `FORWARD_AXIS` / `FORWARD_SIGN` in `src/config.rs`)
+   makes the `fwd_g` column read straight away; the desktop app works out
+   the real forward direction either way.
+2. At the line, power it from a USB power bank with the car level and
+   still. It zeroes for 1 second (yellow), measuring which way is down,
+   then arms (green).
+3. Make the pass. A push of over 0.25 g in any horizontal direction, held
+   for 80 ms, starts the recording, which keeps the 1 s before launch and
+   the 39 s after. Braking, cornering and reversing count as pushes too, so
+   arm it at the line rather than in the pits, or press Restart board in
+   the app once staged. To trigger on forward pushes only, set
+   `TRIGGER_MODE` to `ForwardAxis` (then keep X within about 45° of
+   forward).
 4. The run is saved to flash. Wait for the slow white blink before
    unplugging. Each power-up records **one** run, so the
    drive back cannot overwrite it. Power-cycle before the next pass.
@@ -80,25 +88,42 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
 ```
 
 - **Monitor**: the board's console, quick commands, and a live readout of
-  forward acceleration against the launch trigger.
+  the horizontal push and forward acceleration against the launch trigger.
 - **Runs**: the runs on the board. Double-click one to download it as CSV
   (to `runs/` by default) and plot it. A download takes about 20 s.
 - **Plot**: any of the axes, plus speed, 60 ft and ⅛ mile *estimated* by
-  integrating forward acceleration. Tick "Overlay runs" to compare passes.
+  integrating forward acceleration. Tick "Overlay runs" to compare passes;
+  the **Runs** checkboxes show or hide each loaded run (here and on the
+  Orientation tab), and each run keeps its own colour in every chart.
   The **inferred forward** chart works out which way the car points from
   the run itself, so the board can sit askew: it takes gravity from the
   second before launch, then finds the direction the car accelerated in
-  during the first 4 s (a drag car goes straight). It shades accelerating
+  during the first 4 s (a drag car goes straight). The board can be
+  canted at any angle, even on its edge or upside down, and the default
+  launch trigger works at any angle too. It shades accelerating
   green and braking red, and speed uses this axis when the fit is clear.
   It is not trusted (and says why) when the launch had too much sideways
   motion, or the sensor rotated, which means it isn't mounted firmly.
+- **Orientation**: a sanity check on the inferred forward axis. It draws
+  each loaded run's forward axis (and the "up" it measured before launch)
+  against the sensor's own x, y and z, in a 3D view you can turn and seen
+  from above the board, with the configured axis for comparison. Runs from
+  the same mounting should point the same way; the summary says how
+  closely the trusted ones agree. A canted board's forward axis leaves the
+  board's plane: its "elevation" says by how much.
 - **Flash**: builds and flashes with `partitions.csv`. Stored runs survive.
 
 **Restart board (re-arm)** restarts the logger so it records the next run,
 without unplugging it. Opening the port restarts the board too.
 
-Tests for the forward-axis inference:
-`uv run --with pytest --with pyserial --with matplotlib pytest tools/test_forward.py`.
+**Demo Mode** (a toggle) swaps in five synthetic passes, no board needed:
+the same pass with the board mounted square, askew, backwards, loose
+(which the inference flags), and canted 50°. Use them to try the Plot and Orientation
+tabs. The board status reads `--DEMO--` while it's on. Press it again, or
+open or download a real run, to go back to your own runs.
+
+Tests for the forward-axis inference, the demo runs and the orientation
+view: `uv run --with pytest --with pyserial --with matplotlib pytest tools/`.
 
 If the fonts look blocky, that Python's Tk has no font smoothing (true of
 Pythons installed by uv or mise on Linux). Use the system one:
@@ -131,4 +156,5 @@ at-rest reading subtracted).
 ## Settings
 
 Everything tunable is in `src/config.rs`: range (±8 g by default), filter,
-sample rate (250 Hz), run length, trigger threshold, and mounting axis.
+sample rate (250 Hz), run length, trigger mode and threshold, and
+mounting axis.
