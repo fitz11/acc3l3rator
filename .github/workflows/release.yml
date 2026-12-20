@@ -25,7 +25,7 @@ jobs:
   firmware:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fetch the tag itself (checkout drops an annotated tag's message)
         run: git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
       - name: The serial protocol is recorded (tools/protocol.py says how to fix this)
@@ -39,11 +39,11 @@ jobs:
           python3 tools/release.py assets --tag "$GITHUB_REF_NAME" --out release --notes-file notes.txt
           cp notes.txt release/notes.txt
           cp target/riscv32imc-unknown-none-elf/release/acc3l3rator acc3l3rator.elf
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firmware
           path: release/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: elf
           path: acc3l3rator.elf
@@ -52,8 +52,8 @@ jobs:
     needs: firmware
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: elf
           path: fw
@@ -65,7 +65,7 @@ jobs:
           gh release download $env:ESPFLASH_VERSION -R esp-rs/espflash -p espflash-x86_64-pc-windows-msvc.zip -D espflash
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Expand-Archive espflash/espflash-x86_64-pc-windows-msvc.zip -DestinationPath espflash
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: pip install pyinstaller pyserial matplotlib
@@ -98,7 +98,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/release.py sha256 "dist/acc3l3rator-setup-$version.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer
           path: dist/acc3l3rator-setup-*
@@ -107,7 +107,7 @@ jobs:
     needs: [firmware, windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: out
       - name: Publish the release
