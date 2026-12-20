@@ -1,6 +1,6 @@
 # acc3l3rator: Windows app with firmware updates
 
-Design doc · 2026-12-20 · Status: proposal, not scheduled
+Design doc · 2026-12-20 · Status: built, not yet released (no GitHub repo yet). The app, `tools/updates.py`, `tools/release.py`, `installer/acc3l3rator.iss` and `.github/workflows/release.yml` implement it; the README says how to use them. Until the repo exists, `ACC3L3RATOR_RELEASES` points the app at a local feed.
 
 ## Summary
 
@@ -30,7 +30,7 @@ Today everything assumes a developer machine with the repo checked out.
 | Desktop tool | `tools/gui.py`: Tkinter + pyserial + matplotlib, run with `uv run` | Python, the repo |
 | Paths | ELF from `target/`, CSVs to `runs/` in the repo | The repo layout |
 
-The board is a XIAO ESP32-C3 using its built-in USB serial (VID `0x303A`). The firmware prints `acc3l3rator <version>` at boot, so a host can see the installed version.
+The board is a XIAO ESP32-C3 using its built-in USB serial (VID `0x303A`). The firmware prints `acc3l3rator <version> (storage format N, protocol N)` at boot and on `status`, so a host can see the installed version (firmware before 0.1.0's release printed only `acc3l3rator <version>`, read as format 1, protocol 1).
 
 ## Packaging the app for Windows
 
@@ -67,6 +67,8 @@ Every GitHub Release carries the firmware ELF, `partitions.csv` and a `manifest.
   "version": "0.3.0",
   "elf": "acc3l3rator-0.3.0.elf",
   "sha256": "<hex>",
+  "partitions": "partitions.csv",
+  "partitions_sha256": "<hex>",
   "storage_format": 1,
   "protocol": 1,
   "min_app": "0.2.0",
@@ -86,7 +88,7 @@ The app's flow:
 **Compatibility rules**
 
 - `storage_format` increments whenever the on-flash run layout changes. New firmware should read the previous format or migrate it.
-- `protocol` increments whenever serial commands or the CSV format change in a way the app must know about.
+- `protocol` increments whenever serial commands or the CSV format change in a way the app must know about. `tools/protocol.py` records the protocol as read from the firmware source in `tools/serial-protocol.txt`, and its check (in the tests and the release workflow) fails until any change is either given a new number or declared compatible. The app speaks a range, `APP_PROTOCOLS`, so it keeps driving older firmware across a bump until the oldest is raised on purpose.
 - `min_app` is the oldest app that can drive this firmware; an older app says "update the app first" instead of flashing.
 
 ## Updating the app itself
@@ -99,7 +101,7 @@ The app downloads the new installer, starts it silently, and exits; the installe
 | Download `setup.exe`, run with `/VERYSILENT /SUPPRESSMSGBOXES`, exit, relaunch | Low | One click | **Chosen** |
 | Update framework (`tufup` for PyInstaller) | High | Delta updates, signed metadata | Overkill for a few users |
 
-The check runs at startup and at most once a day, never while flashing or downloading a run. The app verifies the installer's SHA-256 against the release before running it.
+The check runs at startup and at most once a day, never while flashing or downloading a run. The app verifies the installer's SHA-256 against the `<installer>.sha256` published with the release before running it (the manifest is written before the installer exists, so it can't carry it).
 
 ## Release pipeline
 
@@ -156,7 +158,7 @@ Most of the work is in `tools/gui.py`; the firmware needs one small addition.
 **Open questions**
 
 - [ ] Is the repo public? If it stays private, releases need a separate public repo, because the app cannot hold a token.
-- [ ] Do the app and the firmware share one version number, or release separately?
+- [x] Do the app and the firmware share one version number, or release separately? **One version**, Cargo.toml's: one tag releases both.
 - [ ] Sign the installer, or accept the SmartScreen prompt for now?
 
 ## Rollout

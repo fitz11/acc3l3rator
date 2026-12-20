@@ -105,7 +105,7 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     println!();
-    println!("acc3l3rator {}", env!("CARGO_PKG_VERSION"));
+    print_firmware();
 
     // Settings before anything that uses them (the LED's brightness, too).
     let mut flash = FlashStorage::new(peripherals.FLASH);
@@ -595,8 +595,20 @@ fn print_live() {
 }
 
 #[inline(never)]
+/// `acc3l3rator 0.2.0 (storage format 1, protocol 1)`: what the desktop app
+/// reads to know which firmware the board runs.
+fn print_firmware() {
+    println!(
+        "acc3l3rator {} (storage format {}, protocol {})",
+        env!("CARGO_PKG_VERSION"),
+        config::STORAGE_FORMAT,
+        config::PROTOCOL,
+    );
+}
+
 fn print_status() {
     let s = get(&SETTINGS);
+    print_firmware();
     println!("Status: {:?}, storage: {:?}", get(&STATUS), get(&STORAGE));
     println!(
         "Sample rate {} Hz, forward axis {}{}, trigger {} g {} for {} ms.",

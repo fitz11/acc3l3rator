@@ -8,10 +8,12 @@
 #       pyinstaller --noconfirm tools/acc3l3rator.spec
 #
 # ESPFLASH and FIRMWARE override where espflash and the ELF come from.
+# Wrap the folder in an installer with installer/acc3l3rator.iss (Windows).
 # Folder mode, not one file: one file unpacks itself on every launch, starts
 # slower and trips antivirus more often (docs/windows-app-design.md).
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -44,6 +46,9 @@ if not Path(espflash).is_file():
 stage = Path(workpath) / "stage"
 (stage / "firmware").mkdir(parents=True, exist_ok=True)
 shutil.copy2(firmware, stage / "firmware" / "acc3l3rator.elf")
+# The app's version (shared with the firmware), for update checks.
+version = re.search(r'^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
+(stage / "version.txt").write_text(version + "\n")
 
 a = Analysis(
     [str(ROOT / "tools" / "gui.py")],
@@ -51,6 +56,7 @@ a = Analysis(
     datas=[
         (str(ROOT / "partitions.csv"), "."),
         (str(stage / "firmware" / "acc3l3rator.elf"), "firmware"),
+        (str(stage / "version.txt"), "."),
     ],
     # PIL._tkinter_finder: matplotlib's toolbar icons go through PIL.ImageTk.
     hiddenimports=["mpl_toolkits.mplot3d", "PIL._tkinter_finder"],

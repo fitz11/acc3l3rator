@@ -1,0 +1,101 @@
+# The firmware's serial protocol, as tools/protocol.py reads it from the
+# source. Recorded for the PROTOCOL below: see tools/protocol.py before
+# changing it. Don't edit by hand: `python3 tools/protocol.py record`.
+protocol 1
+command: dump
+command: dump <arg>
+command: erase
+command: erase yes
+command: help
+command: list
+command: live
+command: settings
+command: status
+print:   run {:>3}: {:.1} s after launch, {} Hz, {} gaps (slot {})
+print: # [config]
+print: # [data]
+print: # [run]
+print: # acc3l3rator run format=2
+print: # accel_range_g={}
+print: # bias_g={:.4},{:.4},{:.4}
+print: # forward_axis={}{}
+print: # gaps={}
+print: # run_id={}
+print: # sample_rate_hz={}
+print: # samples={}
+print: # trigger_hold_ms={}
+print: # trigger_index={}
+print: # trigger_mode={}
+print: # trigger_threshold_g={}
+print: === BEGIN RUN {}
+print: === END RUN {} checksum={}
+print: === END RUN {} error={e:?}
+print: A run is {:.1} s: {:.1} s before launch, {:.1} s after.
+print: All runs erased.
+print: Armed. Waiting for launch.
+print: ERROR: `{id}` is not a run id.
+print: ERROR: erase failed: {e:?}
+print: ERROR: no such run.
+print: ERROR: reading runs failed: {e:?}
+print: ERROR: run captured but storage is unavailable; it was not saved.
+print: ERROR: run storage is unavailable.
+print: ERROR: run storage unavailable ({e:?}). Runs will not be saved. Flash with `cargo run --release` so partitions.csv is used.
+print: ERROR: saving the run failed: {e:?}
+print: ERROR: sensor not responding ({e:?}). Check wiring; retrying in 2 s.
+print: ERROR: sensor read failed: {e:?}
+print: Launch detected. Recording.
+print: Live readout {}.
+print: Moved during zeroing (swing {:.3} g). Trying again.
+print: PANIC: {info}
+print: Recording complete. Saving.
+print: Sample rate {} Hz, forward axis {}{}, trigger {} g {} for {} ms.
+print: Saved run {} ({} samples, {} missed-sample gaps).
+print: Sensor found: WHO_AM_I=0x{who:02x}{note}. {} Hz, ±{} g.
+print: Settings ({}): sample_rate_hz={} accel_range_g={} run_samples={} pre_trigger_samples={} trigger_mode={} trigger_threshold_g={} trigger_hold_ms={} forward_axis={}{} led_brightness={}
+print: Status: {:?}, storage: {:?}
+print: This deletes every stored run. Type `erase yes` to confirm.
+print: Type `help` for commands.
+print: Unknown command `{cmd}`. Type `help`.
+print: WARNING: couldn't read the settings ({e:?}); using defaults.
+print: WARNING: no data-ready signal on INT (D2/GPIO4). Check the INT wire.
+print: WARNING: settings: ignored `{line}` (not key=value).
+print: WARNING: settings: ignored {key}={value}: {why}.
+print: WARNING: settings: the config partition doesn't hold text.
+print: WARNING: settings: {key} changed: {why}.
+print: WARNING: status LED write failed: {e:?}
+print: Zeroed: x={:.3} g, y={:.3} g, z={:.3} g at rest.
+print: Zeroing. Keep the car still for {} ms.
+print: \x08 \x08
+print: acc3l3rator {} (storage format {}, protocol {})
+print: fwd {:+.3} g | accel x {:+.3} y {:+.3} z {:+.3} g | gyro x {:+.1} y {:+.1} z {:+.1} dps | horiz {:.3} g
+print: t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,fwd_g
+print: {:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.2},{:.4}
+print: {HELP}
+print: {used} of {} run slots used.
+print: {}
+settings word: accel_range_g
+settings word: forward
+settings word: forward_axis
+settings word: horizontal
+settings word: led_brightness
+settings word: pre_trigger_samples
+settings word: run_samples
+settings word: sample_rate_hz
+settings word: trigger_hold_ms
+settings word: trigger_mode
+settings word: trigger_threshold_g
+settings word: x
+settings word: y
+settings word: z
+state: Status::Armed
+state: Status::Recording
+state: Status::SaveFailed
+state: Status::Saved
+state: Status::Saving
+state: Status::SensorError
+state: Status::Starting
+state: Status::Zeroing
+state: StorageHealth::Full
+state: StorageHealth::Missing
+state: StorageHealth::Ok
+state: StorageHealth::Unknown

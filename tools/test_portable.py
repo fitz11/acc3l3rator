@@ -78,7 +78,8 @@ def test_lone_script_follows_the_desktops_documents_folder(home, tmp_path):
     (user-dirs.dirs), and settings to XDG_CONFIG_HOME."""
     tools = tmp_path / "copy"
     tools.mkdir()
-    shutil.copy(HERE / "gui.py", tools)
+    for name in ("gui.py", "updates.py"):
+        shutil.copy(HERE / name, tools)
     config = tmp_path / "xdg"
     config.mkdir()
     (config / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$HOME/Dokumente"\n')

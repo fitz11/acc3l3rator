@@ -93,6 +93,7 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
   the horizontal push and forward acceleration against the launch trigger.
 - **Runs**: the runs on the board. Double-click one to download it as CSV
   (to `runs/` by default) and plot it. A download takes about 25 s.
+  *Download all* fetches every run not yet downloaded this session.
 - **Plot**: any of the axes, plus speed, 60 ft and ⅛ mile *estimated* by
   integrating forward acceleration. Tick "Overlay runs" to compare passes;
   the **Runs** checkboxes show or hide each loaded run (here and on the
@@ -113,8 +114,11 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
   the same mounting should point the same way; the summary says how
   closely the trusted ones agree. A canted board's forward axis leaves the
   board's plane: its "elevation" says by how much.
-- **Flash**: builds and flashes with `partitions.csv`; stored runs and
-  settings survive. **Board settings** edits the settings (below), with the
+- **Flash**: flashes firmware with `partitions.csv`; stored runs and
+  settings survive. Pick the firmware: this repo's own build (built first
+  if ticked), any [release](#releases-and-updates), the firmware a packaged
+  app came with, or any ELF file. By default it downloads the board's runs
+  first. Beside the button: the firmware the board runs. **Board settings** edits the settings (below), with the
   run length worked out as you type, and checks them against the same
   limits as the firmware. *Write to board* writes just the settings, no
   build or flash needed; *Read from board* loads the board's. The app
@@ -160,8 +164,118 @@ uv run --with pyinstaller --with pyserial --with matplotlib \
 
 That gives `dist/acc3l3rator/`, with `acc3l3rator` (`.exe` on Windows) to
 start it. It carries the firmware it was built with and flashes that; Build
-first is greyed out. See `docs/windows-app-design.md` for the installer and
-release plan.
+first is greyed out. On Windows, `iscc /DAppVersion=X.Y.Z installer\acc3l3rator.iss`
+(Inno Setup 6) wraps that folder in `dist\acc3l3rator-setup-X.Y.Z.exe`. See
+`docs/windows-app-design.md` for the design.
+
+### On Windows
+
+The installer carries everything the app needs; nothing else has to be
+installed on Windows 10 or 11.
+
+- **USB driver: none.** The XIAO ESP32-C3's USB port is a standard USB
+  serial device, and Windows 10 and 11 load their own driver for it. It
+  shows as "USB Serial Device (COMx)" in Device Manager, and the app finds
+  it by itself. A second entry, "USB JTAG/serial debug unit", may show
+  without a driver: that's the chip's debug interface, which the app
+  doesn't use. Leave it be. (Windows 7 and 8 would need a driver, and
+  aren't supported.)
+- **A data cable.** Many USB-C cables only charge. If no COM port shows
+  up when the board is plugged in, try another cable.
+- **One program at a time.** Only one program can hold the port: close
+  the Arduino IDE's serial monitor, PuTTY and the like, or the app can't
+  connect or flash.
+- **The Visual C++ runtime** (`VCRUNTIME140.dll`), which espflash needs,
+  ships inside the app next to espflash, so it doesn't need installing.
+  Running `tools/gui.py` from source with espflash downloaded separately
+  does need it: install Microsoft's "Visual C++ Redistributable (x64)" if
+  espflash says `VCRUNTIME140.dll` was not found.
+- **First run of the installer.** It isn't signed yet, so SmartScreen says
+  "Windows protected your PC": press *More info*, then *Run anyway*. It
+  installs for your user only (no admin prompt), to
+  `%LOCALAPPDATA%\Programs\acc3l3rator`.
+- **If the board won't connect or flash** (after a crash, or a bad
+  flash): unplug it, hold the BOOT button while plugging it back in, then
+  flash. That starts its built-in loader, which always answers.
+
+To run `tools/gui.py` from source on Windows instead: install Python from
+python.org (Tk comes with it) or uv, and get espflash from its
+[releases](https://github.com/esp-rs/espflash/releases)
+(`espflash-x86_64-pc-windows-msvc.zip`), put somewhere on `PATH` or in
+`%USERPROFILE%\.cargo\bin`. `cargo install espflash` also works, but needs
+Rust and the Visual Studio C++ build tools.
+
+## Releases and updates
+
+The app can flash any published firmware release, newer or older, and keep
+itself up to date. One version number covers both, Cargo.toml's `version`.
+
+**Publishing a release.** `.github/workflows/release.yml` runs on a version
+tag. It builds the firmware and the Windows installer, then publishes them
+as one GitHub Release: the ELF, `partitions.csv`, `manifest.json` (the
+version, SHA-256s, storage format and protocol) and
+`acc3l3rator-setup-X.Y.Z.exe` with its `.sha256`.
+
+```sh
+# bump `version` in Cargo.toml, commit, then:
+git tag -a v0.2.0 -m "What changed (this becomes the release notes)"
+git push origin v0.2.0
+```
+
+A tag with a hyphen (`v0.2.0-rc1`) makes a pre-release: its firmware is
+offered, but apps don't update to it. Bump `STORAGE_FORMAT` in
+`src/config.rs` when the way runs are stored changes.
+
+**The serial protocol.** `PROTOCOL` in `src/config.rs` numbers what the app
+relies on in the firmware: the commands, every line it prints (a dump's
+CSV too), the state names and the settings keys.
+`tools/serial-protocol.txt` records all of these for the current number.
+The tests and the release workflow run `python3 tools/protocol.py check`,
+which fails, showing the difference, once the firmware changes any of
+them. Then decide:
+
+- If an app that knows the current number would misread or misdrive the
+  new firmware (a command, key or parsed line renamed or removed, a CSV
+  column changed), bump `PROTOCOL` and the newest of `APP_PROTOCOLS` in
+  `tools/updates.py`, then `python3 tools/protocol.py record`.
+- If old apps still work (reworded messages the app doesn't parse, new
+  commands, lines or keys), keep the number:
+  `python3 tools/protocol.py record --compatible`.
+
+The app refuses to flash firmware with a protocol outside `APP_PROTOCOLS`,
+and warns when the connected board's firmware has one.
+
+**In the app.**
+- *Flash* lists the releases with firmware, with their notes. Flashing
+  one downloads it and checks its SHA-256 (it's kept, so it flashes
+  offline next time), downloads the board's runs, flashes, then checks the
+  board came back with the new version. It warns before a release that
+  stores runs differently from the board's firmware, or rolls it back, and
+  refuses one that needs a newer app.
+- At start, at most once a day, and on *Check for updates*, the app looks
+  for a newer release of itself. An installed Windows app offers *Update
+  now*: it downloads the installer, checks its SHA-256, closes, installs
+  silently and opens the new version. Runs and settings are kept. Other
+  copies point to the release page.
+
+**Where releases come from.** `GITHUB_REPO` in `tools/updates.py` names
+the GitHub repo ("owner/repo"). It's empty until the repo exists, and
+until then the app offers only its own firmware. The repo must be public:
+the app has no token to read a private one.
+
+To try releases and updates before that, make a local feed, which the app
+reads the same way as GitHub's:
+
+```sh
+cargo build --release
+python3 tools/release.py assets --out dist/release --notes "What changed"
+python3 tools/release.py feed dist/feed dist/release   # add --installer for an .exe
+ACC3L3RATOR_RELEASES=dist/feed uv run tools/gui.py
+```
+
+`ACC3L3RATOR_RELEASES` also takes "owner/repo" or an https:// URL, to
+point a copy at another set of releases. `python3 tools/updates.py
+dist/feed` lists what a feed offers.
 
 ## Getting the data
 

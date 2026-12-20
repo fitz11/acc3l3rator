@@ -33,6 +33,7 @@ import textwrap
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +78,8 @@ try:
 except ImportError:
     HAVE_MPL = False
 
+import updates  # noqa: E402  (beside this file)
+
 # Where things live. Three ways to run the app:
 #  - from a checkout of the repo: everything in the repo, as a developer expects
 #    (firmware from target/, runs in runs/, settings in acc3l3rator.config);
@@ -101,6 +104,15 @@ def user_data_dir() -> Path:
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / APP_NAME
+
+
+def user_cache_dir() -> Path:
+    """Where downloaded firmware and installers are kept: they can be fetched again."""
+    if os.name == "nt":
+        return user_data_dir()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / APP_NAME
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / APP_NAME
 
 
 def documents_dir() -> Path:
@@ -151,6 +163,9 @@ else:
     SETTINGS_FILE = user_data_dir() / "acc3l3rator.config"
     FILES_DIR = documents_dir() / APP_NAME
 RUNS_DIR = FILES_DIR / "runs"
+# One version for the app and the firmware: Cargo.toml's, or the one written into a packaged app.
+APP_VERSION = updates.app_version(ROOT, FROZEN)
+UPDATE_SCHEDULE = user_data_dir() / "updates.json"
 
 
 def existing_dir(path: Path) -> str:
@@ -346,6 +361,9 @@ class Link:
         m = SETTINGS_RE.match(line)
         if m:
             put(("board_settings", m.group(1), parse_meta(m.group(2))))
+        fw = updates.parse_firmware_line(line)
+        if fw:
+            put(("board_firmware", fw))
         put(("text", line))
 
 
@@ -1102,7 +1120,7 @@ def _draw_orientation_top(ax, fitted, configured) -> None:
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("acc3l3rator")
+        self.title(f"acc3l3rator {APP_VERSION}".strip())
         self.geometry("1180x760")
         self.minsize(900, 600)
 
@@ -1119,15 +1137,26 @@ class App(tk.Tk):
         self.downloaded: dict[int, Path] = {}
         self.runs: list[Run] = []
         self.flash_proc: subprocess.Popen | None = None
+        self.flashing = False  # from the first espflash (or cargo) step to the last
         self.last_sent = ""
         self.link_widgets: list[ttk.Widget] = []
         self.board_state = "not connected"  # the board's real state, shown unless in demo mode
         self.pre_demo_runs: list[Run] = []  # the runs loaded before demo mode, given back after
         self.run_pickers: list[ttk.Frame] = []  # one per tab, each with a checkbox per run
         self.run_vars: list[tk.BooleanVar] = []
+        # Releases and updates (tools/updates.py).
+        self.board_fw: updates.BoardFirmware | None = None  # what the connected board runs
+        self.expect_fw: str | None = None  # the version just flashed, to confirm after reconnecting
+        self.releases: list[updates.Release] = []
+        self.releases_checked = False  # this session
+        self.checking_releases = False
+        self.app_update: updates.Release | None = None
+        self.fw_job = False  # downloading firmware or an installer
+        self.backup: dict | None = None  # downloading every run on the board, maybe before flashing
 
         self._style()
         self._build_topbar()
+        self._build_update_bar()
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         self._build_monitor()
@@ -1143,7 +1172,9 @@ class App(tk.Tk):
         self.refresh_ports(auto=True)
         self._set_connected(False)
         self.protocol("WM_DELETE_WINDOW", self._quit)
+        self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.after(50, self._poll)
+        self.after(2000, self._startup_check)
 
     # -- look -----------------------------------------------------------------
 
@@ -1173,6 +1204,7 @@ class App(tk.Tk):
     def _build_topbar(self) -> None:
         bar = ttk.Frame(self, padding=(10, 10, 10, 8))
         bar.pack(fill="x")
+        self.topbar = bar
         ttk.Label(bar, text="Port").pack(side="left")
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(bar, textvariable=self.port_var, state="readonly", width=42)
@@ -1229,6 +1261,9 @@ class App(tk.Tk):
             messagebox.showerror("Can't open the port", f"{p.device}: {e}\n\nIs another program using it?")
             return False
         self.link_serial = p.serial_number
+        self.board_fw = None
+        self.board_fw_var.set("On the board: waiting for it to say...")
+        self.after(3000, self._ask_firmware)
         self.live_on = False
         self.live.clear()
         self._set_connected(True)
@@ -1242,6 +1277,8 @@ class App(tk.Tk):
             self.link = None
         self.live_on = False
         self.pending_dump = None
+        if self.backup:
+            self._backup_failed("the board disconnected")
         self._set_connected(False)
         self.console_note(note)
         self.status(note)
@@ -1482,6 +1519,7 @@ class App(tk.Tk):
             ("Refresh list", lambda: self.send("list")),
             ("Download", lambda: self.download_selected(plot=False)),
             ("Download && plot", lambda: self.download_selected(plot=True)),
+            ("Download all", self.download_all),
         ):
             b = ttk.Button(top, text=text.replace("&&", "&"), command=fn)
             b.pack(side="left", padx=(0, 4))
@@ -1540,6 +1578,10 @@ class App(tk.Tk):
         self.slots_var.set(f"{used} of {total} slots used")
         if runs:
             self.tree.selection_set(self.tree.get_children()[0])
+        b = self.backup
+        if b and b["queue"] is None:
+            b["queue"] = sorted(r["id"] for r in runs if r["id"] not in self.downloaded)
+            self._backup_next()
 
     def download_selected(self, plot: bool) -> None:
         sel = self.tree.selection()
@@ -1570,6 +1612,8 @@ class App(tk.Tk):
             if self.link:
                 self.link.expect_dump = False
             self.status("The board didn't answer the download. Is it still connected?")
+            if self.backup:
+                self._backup_failed("the board didn't answer a download")
 
     def on_dump_done(self, run_id: int, lines: list[str], end_line: str) -> None:
         p = self.pending_dump or {"plot": False}
@@ -1583,6 +1627,8 @@ class App(tk.Tk):
             path.write_text(content, encoding="utf-8")
         except OSError as e:
             messagebox.showerror("Couldn't save the run", str(e))
+            if self.backup:
+                self._backup_failed(f"run {run_id} couldn't be saved")
             return
         self.downloaded[run_id] = path
         if self.tree.exists(str(run_id)):
@@ -1597,6 +1643,10 @@ class App(tk.Tk):
         self.status(msg)
         if p.get("plot"):
             self.open_run(path, switch=True)
+        b = self.backup
+        if b and b.get("current") == run_id:
+            b["saved"] += 1
+            self.after(300, self._backup_next)
 
     def erase_all(self) -> None:
         if self._confirm_erase():
@@ -1990,16 +2040,31 @@ class App(tk.Tk):
         fw = ttk.LabelFrame(tab, text="Firmware", padding=10)
         fw.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         fw.columnconfigure(1, weight=1)
-        ttk.Label(fw, text="Firmware (ELF)").grid(row=0, column=0, sticky="w")
+        ttk.Label(fw, text="Firmware").grid(row=0, column=0, sticky="w")
+        self.fw_options: list[tuple[str, str, updates.Release | None]] = []
+        self.fw_choice_var = tk.StringVar()
+        self.fw_box = ttk.Combobox(fw, textvariable=self.fw_choice_var, state="readonly")
+        self.fw_box.grid(row=0, column=1, sticky="ew", padx=6)
+        self.fw_box.bind("<<ComboboxSelected>>", lambda _e: self._fw_choice_changed())
+        self.check_btn = ttk.Button(fw, text="Check for updates", command=lambda: self.check_releases(manual=True))
+        self.check_btn.grid(row=0, column=2)
+
+        self.file_label = ttk.Label(fw, text="File")
+        self.file_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.elf_var = tk.StringVar(value=str(DEFAULT_ELF))
-        ttk.Entry(fw, textvariable=self.elf_var).grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(fw, text="Browse...", command=self._pick_elf).grid(row=0, column=2)
+        self.file_entry = ttk.Entry(fw, textvariable=self.elf_var)
+        self.file_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=(4, 0))
+        self.file_btn = ttk.Button(fw, text="Browse...", command=self._pick_elf)
+        self.file_btn.grid(row=1, column=2, pady=(4, 0))
+        self.fw_info_var = tk.StringVar()
+        ttk.Label(fw, textvariable=self.fw_info_var, style="Hint.TLabel", wraplength=440, justify="left").grid(
+            row=2, column=1, columnspan=2, sticky="w", pady=(4, 0))
 
         # Greyed out, with the reason, where the firmware can't be built.
         self.build_blocked = build_unavailable()
         self.build_var = tk.BooleanVar(value=not self.build_blocked)
         build_row = ttk.Frame(fw)
-        build_row.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        build_row.grid(row=3, column=1, sticky="w", pady=(6, 0))
         self.build_check = ttk.Checkbutton(build_row, text="Build first (cargo build --release)",
                                            variable=self.build_var)
         self.build_check.pack(anchor="w")
@@ -2009,21 +2074,31 @@ class App(tk.Tk):
                       wraplength=380, justify="left").pack(anchor="w", padx=(22, 0))
         self.reconnect_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(fw, text="Connect to the board afterwards", variable=self.reconnect_var).grid(
-            row=2, column=1, sticky="w"
+            row=4, column=1, sticky="w"
         )
         self.flash_settings_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(fw, text="Also write the board settings (right)", variable=self.flash_settings_var).grid(
-            row=3, column=1, sticky="w"
+            row=5, column=1, sticky="w"
         )
-        self.flash_btn = ttk.Button(fw, text="Flash board", command=self.flash)
-        self.flash_btn.grid(row=4, column=1, sticky="w", pady=8)
+        self.backup_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fw, text="Download the board's runs first (to the Runs tab's folder)",
+                        variable=self.backup_var).grid(row=6, column=1, sticky="w")
+        flash_row = ttk.Frame(fw)
+        flash_row.grid(row=7, column=1, columnspan=2, sticky="w", pady=8)
+        self.flash_btn = ttk.Button(flash_row, text="Flash board", command=self.flash)
+        self.flash_btn.pack(side="left")
+        self.board_fw_var = tk.StringVar(value="On the board: connect to see its firmware.")
+        ttk.Label(flash_row, textvariable=self.board_fw_var, style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        self.feed_var = tk.StringVar()
+        ttk.Label(fw, textvariable=self.feed_var, style="Hint.TLabel", wraplength=440, justify="left").grid(
+            row=8, column=0, columnspan=3, sticky="w")
         self.flash_hint = ttk.Label(
             fw,
-            text=f"Flashes with {PARTITIONS.name}, which keeps the partitions that store runs and "
-            "settings. Runs and settings already on the board survive reflashing.",
-            style="Hint.TLabel", wraplength=420, justify="left",
+            text=f"Flashes with {PARTITIONS.name} (or the release's), which keeps the partitions that store "
+            "runs and settings. Runs and settings already on the board survive reflashing.",
+            style="Hint.TLabel", wraplength=440, justify="left",
         )
-        self.flash_hint.grid(row=5, column=0, columnspan=3, sticky="w")
+        self.flash_hint.grid(row=9, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         box = ttk.LabelFrame(tab, text="Board settings", padding=10)
         box.grid(row=0, column=1, sticky="nsew")
@@ -2037,6 +2112,8 @@ class App(tk.Tk):
         self.flash_log.tag_configure("error", foreground="#b00020")
         self.flash_log.tag_configure("ok", foreground="#2e7d32")
         self.flash_log.tag_configure("cmd", foreground="#1565c0")
+        self._refresh_fw_choices()
+        self._show_feed_state()
 
     # (key, label, widget, options or (low, high, step), unit)
     SETTING_FIELDS = [
@@ -2116,7 +2193,7 @@ class App(tk.Tk):
         if values.get("accel_range_g") == 2:
             hints.append("±2 g can clip a hard launch or hard braking.")
         self.settings_hint_var.set(" ".join(hints))
-        self.write_settings_btn.state(["disabled" if errors or self.flash_proc else "!disabled"])
+        self.write_settings_btn.state(["disabled" if errors or self.busy() else "!disabled"])
 
     def _apply_settings_text(self, text: str, quiet: bool = False) -> None:
         """Fills the form from a settings file: its values over the defaults,
@@ -2173,15 +2250,16 @@ class App(tk.Tk):
                     self.setting_vars[k].set(v)
             self.status("Loaded the board's settings into the form.")
 
-    def _settings_step(self, espflash: str, port) -> list[str] | None:
+    def _settings_step(self, espflash: str, port, partitions: Path | None = None) -> list[str] | None:
         """The command that writes the form's settings to the board, or None
-        (after saying why) if they can't be written."""
+        (after saying why) if they can't be written. `partitions`: the table
+        being flashed, if not the app's."""
         values, errors = self.settings_values()
         if errors:
             messagebox.showerror("Settings not valid", self.settings_error_var.get())
             return None
         try:
-            offset = partition_offset(PARTITIONS, SETTINGS_PARTITION)
+            offset = partition_offset(partitions or PARTITIONS, SETTINGS_PARTITION)
         except (OSError, ValueError) as e:
             messagebox.showerror("No settings partition", str(e))
             return None
@@ -2198,7 +2276,8 @@ class App(tk.Tk):
 
     def write_settings(self) -> None:
         """Writes only the settings: no build, no firmware flash."""
-        if self.flash_proc:
+        if self.busy():
+            self.status(f"Wait: {self.busy()}.")
             return
         tools = self._flash_tools()
         if tools is None:
@@ -2235,44 +2314,108 @@ class App(tk.Tk):
         return p, espflash
 
     def flash(self) -> None:
-        if self.flash_proc:
+        """Flashes the chosen firmware: a release is downloaded and checked
+        first, then the board's runs are downloaded (if ticked), then espflash."""
+        if self.busy():
+            self.status(f"Wait: {self.busy()}.")
             return
+        kind, rel = self.fw_choice()
+        if kind == "release":
+            blockers, warnings = updates.compatibility(rel.manifest, APP_VERSION, self.board_fw)
+            if blockers:
+                messagebox.showerror("Can't flash this release", "\n\n".join(blockers))
+                return
+            warnings = [w for w in warnings if not w.startswith("The board already runs")]
+            if warnings and not messagebox.askokcancel(
+                    f"Flash {rel.version}?", "\n\n".join(warnings) + "\n\nFlash it anyway?", icon="warning"):
+                return
         tools = self._flash_tools()
         if tools is None:
             return
-        p, espflash = tools
-        steps = []
-        build = self.build_var.get() and not self.build_blocked
-        if build:
-            cargo = find_tool("cargo")
-            if not cargo:
-                messagebox.showerror("cargo not found", "Install Rust (rustup.rs), or untick 'Build first'.")
-                return
-            steps.append([cargo, "build", "--release"])
-        elf = self.elf_var.get()
-        if not build and not Path(elf).is_file():
-            how = "Build it first." if not self.build_blocked else "Pick the firmware file with Browse."
-            messagebox.showerror("No firmware", f"{elf} doesn't exist. {how}")
+        port, espflash = tools
+        plan = {"kind": kind, "release": rel, "port": port, "espflash": espflash,
+                "build": kind == "local" and self.build_var.get() and not self.build_blocked,
+                "elf": self.elf_var.get(), "partitions": PARTITIONS, "version": None}
+        if kind == "bundled":
+            plan["elf"], plan["version"] = str(DEFAULT_ELF), APP_VERSION or None
+        if kind in ("local", "file", "bundled") and not plan["build"] and not Path(plan["elf"]).is_file():
+            how = "Build it first." if kind == "local" and not self.build_blocked else "Pick the firmware file."
+            messagebox.showerror("No firmware", f"{plan['elf']} doesn't exist. {how}")
             return
-        steps.append([espflash, "flash", "--chip", "esp32c3", "--partition-table", str(PARTITIONS),
-                      "--port", p.device, "--non-interactive", elf])
-        what = "firmware"
+        if plan["build"] and not find_tool("cargo"):
+            messagebox.showerror("cargo not found", "Install Rust (rustup.rs), or untick 'Build first'.")
+            return
+        if self.flash_settings_var.get() and self.settings_values()[1]:
+            messagebox.showerror("Settings not valid", self.settings_error_var.get())
+            return
+        if kind == "release":
+            self._fetch_firmware(plan)
+        else:
+            self._flash_after_backup(plan)
+
+    def _fetch_firmware(self, plan: dict) -> None:
+        """Downloads a release's firmware off the UI thread (or finds it in the cache)."""
+        rel = plan["release"]
+        self.fw_job = True
+        self._lock_flash_buttons(True)
+        self.status(f"Downloading firmware {rel.version}...")
+
+        def work():
+            try:
+                elf, parts = updates.firmware_files(rel, user_cache_dir())
+                self.events.put(("fw_files", plan, elf, parts, None))
+            except updates.UpdateError as e:
+                self.events.put(("fw_files", plan, None, None, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_fw_files(self, plan: dict, elf: Path | None, parts: Path | None, error: str | None) -> None:
+        self.fw_job = False
+        self._lock_flash_buttons(False)
+        if error:
+            messagebox.showerror("Firmware download failed", error)
+            self.status(f"Nothing flashed: {error}")
+            return
+        plan["elf"], plan["version"] = str(elf), plan["release"].version
+        if parts:
+            plan["partitions"] = parts
+        self.flash_write(f"Firmware {plan['version']}: {elf} (SHA-256 checked)", "ok")
+        self._flash_after_backup(plan)
+
+    def _flash_after_backup(self, plan: dict) -> None:
+        if self.backup_var.get():
+            self.start_backup(then=lambda: self._flash_go(plan))
+        else:
+            self._flash_go(plan)
+
+    def _flash_go(self, plan: dict) -> None:
+        espflash, port = plan["espflash"], plan["port"]
+        steps = []
+        if plan["build"]:
+            steps.append([find_tool("cargo") or "cargo", "build", "--release"])
+        steps.append([espflash, "flash", "--chip", "esp32c3", "--partition-table", str(plan["partitions"]),
+                      "--port", port.device, "--non-interactive", plan["elf"]])
+        what = f"firmware {plan['version']}" if plan["version"] else "firmware"
         if self.flash_settings_var.get():
-            step = self._settings_step(espflash, p)
+            step = self._settings_step(espflash, port, plan["partitions"])
             if step is None:
                 return
             steps.append(step)
-            what = "firmware and settings"
-        self._start_board_job(steps, p, what)
+            what += " and settings"
+        if plan["kind"] == "local":  # Cargo.toml's version now, which a rebuild may have changed
+            plan["version"] = updates.app_version(ROOT, frozen=False) or None
+        self.expect_fw = plan["version"]
+        self._start_board_job(steps, port, what)
 
     def _start_board_job(self, steps: list[list[str]], p, what: str) -> None:
         """Runs espflash (and cargo) steps against the board, off the UI thread."""
         self.flash_what = what
+        self.flashing = True
         self.reconnect_serial = p.serial_number if (self.reconnect_var.get() or self.link) else None
+        self.board_fw = None
         if self.link:
             self.disconnect("Disconnected for flashing.")
-        self.flash_btn.state(["disabled"])
-        self.write_settings_btn.state(["disabled"])
+        self._lock_flash_buttons(True)
         self.connect_btn.state(["disabled"])
         self.flash_log.configure(state="normal")
         self.flash_log.delete("1.0", "end")
@@ -2319,11 +2462,12 @@ class App(tk.Tk):
         self.events.put(("flash_done", None))
 
     def on_flash_done(self, error: str | None) -> None:
-        self.flash_btn.state(["!disabled"])
+        self.flashing = False
+        self._lock_flash_buttons(False)
         self.connect_btn.state(["!disabled"])
-        self._settings_changed()  # re-enables Write to board if the settings are valid
         what = getattr(self, "flash_what", "firmware")
         if error:
+            self.expect_fw = None
             self.flash_write(f"Failed: {error}", "error")
             self.status(f"Writing {what} failed: {error}. See the Flash tab.")
             self.set_state("flash failed")
@@ -2338,6 +2482,336 @@ class App(tk.Tk):
                 if self.connect():
                     self.nb.select(0)
             self.after(1500, reconnect)
+
+    # -- releases and updates -------------------------------------------------
+
+    def busy(self) -> str:
+        """What the app is in the middle of, or "" if nothing an update or a flash must wait for."""
+        if self.flashing or self.flash_proc:
+            return "the board is being flashed"
+        if self.fw_job:
+            return "a download is running"
+        if self.backup:
+            return "the board's runs are downloading"
+        if self.pending_dump:
+            return "a run is downloading"
+        return ""
+
+    def _lock_flash_buttons(self, locked: bool) -> None:
+        for b in (self.flash_btn, self.check_btn, self.update_btn):
+            b.state(["disabled"] if locked else ["!disabled"])
+        if locked:
+            self.write_settings_btn.state(["disabled"])
+        else:
+            self._settings_changed()  # re-enables Write to board if the settings are valid
+
+    def _firmware_options(self) -> list[tuple[str, str, updates.Release | None]]:
+        """(label, kind, release) for the Firmware box: the app's own firmware,
+        each release with firmware, and any file."""
+        opts: list[tuple[str, str, updates.Release | None]] = []
+        if FROZEN:
+            opts.append((f"{APP_VERSION or 'The firmware'}, which came with this app", "bundled", None))
+        elif IN_REPO:
+            opts.append(("Built here (target/.../release/acc3l3rator)", "local", None))
+        for r in self.releases:
+            if r.manifest:
+                opts.append((f"Release {r.label}", "release", r))
+        opts.append(("A file on this computer", "file", None))
+        return opts
+
+    def fw_choice(self) -> tuple[str, updates.Release | None]:
+        for label, kind, rel in self.fw_options:
+            if label == self.fw_choice_var.get():
+                return kind, rel
+        return self.fw_options[0][1], self.fw_options[0][2]
+
+    def _refresh_fw_choices(self) -> None:
+        """Refills the Firmware box, keeping the choice if it's still there."""
+        kind, rel = self.fw_choice() if self.fw_options else ("", None)
+        self.fw_options = self._firmware_options()
+        self.fw_box["values"] = [o[0] for o in self.fw_options]
+        same = [o[0] for o in self.fw_options
+                if o[1] == kind and (rel is None or (o[2] is not None and o[2].version == rel.version))]
+        self.fw_choice_var.set(same[0] if same else self.fw_options[0][0])
+        self._fw_choice_changed()
+
+    def _fw_choice_changed(self) -> None:
+        kind, rel = self.fw_choice()
+        for w in (self.file_label, self.file_entry, self.file_btn):
+            if kind in ("local", "file"):
+                w.grid()
+            else:
+                w.grid_remove()
+        self.file_entry.state(["!disabled"] if kind == "file" else ["disabled"])
+        if kind == "local":
+            self.elf_var.set(str(DEFAULT_ELF))
+        # Build first only means something for this repo's own build: unticked for anything else.
+        if kind == "local":
+            self.build_var.set(getattr(self, "build_wanted", not self.build_blocked) and not self.build_blocked)
+        elif self.build_check.instate(["!disabled"]):
+            self.build_wanted = self.build_var.get()
+            self.build_var.set(False)
+        self.build_check.state(["!disabled"] if kind == "local" and not self.build_blocked else ["disabled"])
+        if kind == "release":
+            blockers, warnings = updates.compatibility(rel.manifest, APP_VERSION, self.board_fw)
+            notes = textwrap.shorten(" ".join(rel.notes.split()), 300, placeholder="...") if rel.notes else ""
+            info = "\n".join(x for x in [notes, *blockers, *warnings] if x)
+        elif kind == "bundled":
+            info = f"The firmware this app came with ({APP_VERSION}): flashes without a network."
+        elif kind == "local":
+            info = "This repo's own build, built first if ticked below."
+        else:
+            info = "Any acc3l3rator firmware ELF file."
+        self.fw_info_var.set(info)
+
+    def _feed(self) -> tuple[str | None, str]:
+        """The release feed's URL, or None and why."""
+        try:
+            url = updates.feed_url()
+        except updates.UpdateError as e:
+            return None, str(e)
+        return url, "" if url else (f"No release feed is set up yet (set {updates.FEED_ENV}; see the README), "
+                                    "so only the firmware above can be flashed.")
+
+    def _show_feed_state(self, text: str | None = None) -> None:
+        if text is None:
+            url, why = self._feed()
+            if not url:
+                text = why
+            elif self.releases_checked:
+                fw = [r for r in self.releases if r.manifest]
+                text = (f"{len(fw)} release{'s' if len(fw) != 1 else ''} with firmware, newest {fw[0].version}."
+                        if fw
+                        else "No releases with firmware yet.")
+            else:
+                text = "Releases not checked yet."
+        self.feed_var.set(f"Releases: {text}")
+
+    def check_releases(self, manual: bool = False) -> None:
+        """Reads the release list off the UI thread; on_releases takes the answer."""
+        url, why = self._feed()
+        if not url:
+            self._show_feed_state()
+            if manual:
+                self.status(why)
+            return
+        if self.checking_releases:
+            return
+        self.checking_releases = True
+        self._show_feed_state("checking...")
+
+        def work():
+            try:
+                self.events.put(("releases", updates.list_releases(url), None, manual))
+            except updates.UpdateError as e:
+                self.events.put(("releases", None, str(e), manual))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_releases(self, releases: list | None, error: str | None, manual: bool) -> None:
+        self.checking_releases = False
+        if error:
+            self._show_feed_state(f"couldn't check: {error}")
+            if manual:
+                self.status(f"Couldn't check for updates: {error}")
+            return
+        self.releases = releases
+        self.releases_checked = True
+        updates.CheckSchedule(UPDATE_SCHEDULE).checked()
+        self._refresh_fw_choices()
+        self._show_feed_state()
+        upd = updates.newest_app_update(releases, APP_VERSION) if APP_VERSION else None
+        if upd:
+            self.show_app_update(upd)
+        elif manual:
+            self.status(f"This app ({APP_VERSION or 'unknown version'}) is up to date.")
+        if self.board_fw:
+            self._note_firmware_update()
+
+    def _startup_check(self) -> None:
+        """At start, at most once a day, and never in the middle of something."""
+        if not self._feed()[0] or not updates.CheckSchedule(UPDATE_SCHEDULE).due():
+            return
+        if self.busy():
+            self.after(60_000, self._startup_check)
+            return
+        self.check_releases()
+
+    def _tab_changed(self, _event=None) -> None:
+        """The Flash tab lists releases: read them the first time it's opened."""
+        if self.nb.select() == str(self.flash_tab) and not self.releases_checked and self._feed()[0]:
+            self.check_releases()
+
+    def _build_update_bar(self) -> None:
+        """Shown when a newer app is out (packed by show_app_update)."""
+        self.update_bar = ttk.Frame(self, padding=(10, 0, 10, 6))
+        self.update_var = tk.StringVar()
+        ttk.Label(self.update_bar, textvariable=self.update_var, foreground="#1565c0").pack(side="left")
+        ttk.Button(self.update_bar, text="Later", command=self.update_bar.pack_forget).pack(side="right")
+        self.notes_btn = ttk.Button(self.update_bar, text="What's new", command=self._open_release_page)
+        self.notes_btn.pack(side="right", padx=4)
+        self.update_btn = ttk.Button(self.update_bar, text="Update now", command=self.update_app)
+        self.update_btn.pack(side="right")
+
+    def show_app_update(self, rel: updates.Release) -> None:
+        self.app_update = rel
+        if updates.can_self_update(FROZEN) and rel.installer:
+            self.update_var.set(f"acc3l3rator {rel.version} is out (this is {APP_VERSION}). "
+                                "Update now: the app closes, updates and opens again.")
+            self.update_btn.configure(text="Update now", command=self.update_app)
+            self.notes_btn.pack(side="right", padx=4, before=self.update_btn)
+        else:
+            how = "git pull and rebuild" if IN_REPO else "get it from the release page"
+            self.update_var.set(f"acc3l3rator {rel.version} is out (this is {APP_VERSION}): {how}.")
+            self.update_btn.configure(text="Open release page", command=self._open_release_page)
+            self.notes_btn.pack_forget()  # the same page
+        self.update_bar.pack(fill="x", after=self.topbar)
+
+    def _open_release_page(self) -> None:
+        if self.app_update and self.app_update.page:
+            webbrowser.open(self.app_update.page)
+
+    def update_app(self) -> None:
+        """Downloads the new installer, checks it, runs it silently and quits;
+        the installer replaces the app and starts the new version."""
+        rel = self.app_update
+        if rel is None:
+            return
+        if self.busy():
+            self.status(f"Update after this finishes: {self.busy()}.")
+            return
+        self.fw_job = True
+        self._lock_flash_buttons(True)
+        self.status(f"Downloading acc3l3rator {rel.version}...")
+
+        def progress(done, total):
+            if total:
+                self.events.put(("update_progress", done, total))
+
+        def work():
+            try:
+                self.events.put(("installer", updates.installer_file(rel, user_cache_dir(), progress), None))
+            except updates.UpdateError as e:
+                self.events.put(("installer", None, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_installer(self, path: Path | None, error: str | None) -> None:
+        self.fw_job = False
+        self._lock_flash_buttons(False)
+        rel = self.app_update
+        if error:
+            self.status(f"The update failed: {error}")
+            if messagebox.askyesno("Update failed", f"{error}\n\nOpen the release page to download it yourself?"):
+                self._open_release_page()
+            return
+        if not messagebox.askokcancel(
+                "Update the app", f"acc3l3rator closes now, installs {rel.version} and opens again. "
+                "Runs and settings are kept."):
+            self.status("Update downloaded. Press Update now again to install it.")
+            return
+        try:
+            updates.start_installer(path)
+        except updates.UpdateError as e:
+            messagebox.showerror("Update failed", f"{e}\n\nThe installer is at {path}.")
+            return
+        self._close()
+
+    def on_board_firmware(self, fw: updates.BoardFirmware) -> None:
+        self.board_fw = fw
+        self.board_fw_var.set(f"On the board: firmware {fw.version} (storage format {fw.storage_format}).")
+        problem = updates.protocol_problem(fw.protocol, f"The board's firmware ({fw.version})")
+        if problem and getattr(self, "_warned_protocol", None) != fw:
+            self._warned_protocol = fw
+            self.console_write(f"WARNING: {problem} Until then, parts of this app may misread it.", "warn")
+            self.status(problem)
+        if self.expect_fw:
+            if fw.version == self.expect_fw:
+                self.flash_write(f"The board now runs firmware {fw.version}.", "ok")
+            else:
+                self.flash_write(f"The board runs {fw.version}, not {self.expect_fw}: the flash may not have "
+                                 "taken. Try again.", "error")
+                self.status(f"The board still runs {fw.version}, not {self.expect_fw}. See the Flash tab.")
+            self.expect_fw = None
+        self._note_firmware_update()
+        self._fw_choice_changed()
+
+    def _note_firmware_update(self) -> None:
+        newest = next((r for r in self.releases if r.manifest and not r.prerelease), None)
+        fw = self.board_fw
+        if newest and fw and updates.newer(newest.version, fw.version) and getattr(self, "_noted", None) != fw.version:
+            self._noted = fw.version
+            self.console_note(f"Firmware {newest.version} is out (the board runs {fw.version}): see the Flash tab.")
+
+    def _ask_firmware(self) -> None:
+        """For a board that didn't restart when the port opened: ask what it runs."""
+        if self.link and self.board_fw is None:
+            self.send("status")
+
+    # -- downloading every run ------------------------------------------------------
+
+    def download_all(self) -> None:
+        if self.busy():
+            self.status(f"Wait: {self.busy()}.")
+            return
+        self.start_backup(then=None)
+
+    def start_backup(self, then) -> None:
+        """Downloads every run on the board not yet downloaded this session,
+        one by one, then calls `then` (the flash). Connects if need be."""
+        fresh = self.link is None
+        if fresh and not self.connect():
+            return
+        self.backup = {"then": then, "queue": None, "saved": 0, "tries": 0}
+        self._lock_flash_buttons(True)
+        # A board that just restarted (opening the port restarts it) needs a moment to answer.
+        self.after(2500 if fresh else 0, self._backup_list)
+
+    def _backup_list(self) -> None:
+        b = self.backup
+        if not b or b["queue"] is not None:
+            return
+        b["tries"] += 1
+        self.status("Asking the board for its runs...")
+        self.send("list")
+        self.after(6000, self._backup_list_timeout)
+
+    def _backup_list_timeout(self) -> None:
+        b = self.backup
+        if b and b["queue"] is None:
+            if b["tries"] < 2:
+                self._backup_list()
+            else:
+                self._backup_failed("the board didn't list its runs")
+
+    def _backup_next(self) -> None:
+        b = self.backup
+        if not b:
+            return
+        if not b["queue"]:
+            self.backup = None
+            self._lock_flash_buttons(False)
+            folder = Path(self.runs_dir_var.get()).expanduser()
+            msg = (f"Downloaded {b['saved']} runs to {folder}." if b["saved"]
+                   else "No runs to download: all are downloaded already, or the board has none.")
+            self.console_note(msg)
+            self.status(msg)
+            if b["then"]:
+                b["then"]()
+            return
+        run_id = b["queue"].pop(0)
+        b["current"] = run_id
+        self.download(run_id, plot=False)
+
+    def _backup_failed(self, why: str) -> None:
+        b, self.backup = self.backup, None
+        if not b:
+            return
+        self._lock_flash_buttons(False)
+        if b["then"]:
+            messagebox.showerror("Nothing flashed", f"Couldn't download the board's runs first: {why}.\n\n"
+                                 "Untick 'Download the board's runs first' to flash anyway.")
+        self.status(f"Downloading every run stopped: {why}.")
 
     # -- event pump -----------------------------------------------------------
 
@@ -2384,6 +2858,8 @@ class App(tk.Tk):
             self.pending_dump = None
             self.status(f"Download failed: {ev[1]}")
             self.console_write(ev[1], "error")
+            if self.backup:
+                self._backup_failed(ev[1])
         elif kind == "lost":
             self.disconnect(f"Lost the board ({ev[1]}). Check the cable, then press Rescan and Connect.")
         elif kind == "flash_out":
@@ -2392,6 +2868,16 @@ class App(tk.Tk):
             self.on_flash_done(ev[1])
         elif kind == "board_settings":
             self.on_board_settings(ev[1], ev[2])
+        elif kind == "board_firmware":
+            self.on_board_firmware(ev[1])
+        elif kind == "releases":
+            self.on_releases(*ev[1:])
+        elif kind == "fw_files":
+            self.on_fw_files(*ev[1:])
+        elif kind == "installer":
+            self.on_installer(*ev[1:])
+        elif kind == "update_progress":
+            self.status(f"Downloading the update... {ev[1] * 100 // ev[2]}%")
 
     def status(self, text: str) -> None:
         self.status_var.set(text)
@@ -2405,6 +2891,9 @@ class App(tk.Tk):
             return
         if self.flash_proc:
             self.flash_proc.terminate()
+        self._close()
+
+    def _close(self) -> None:
         if self.link:
             self.link.close()
         self.destroy()

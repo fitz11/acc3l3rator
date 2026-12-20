@@ -1,0 +1,113 @@
+# On a version tag, builds the firmware and the Windows installer and
+# publishes them as one GitHub Release, which the app reads to offer firmware
+# and to update itself (docs/windows-app-design.md).
+#
+#   # bump `version` in Cargo.toml, commit, then:
+#   git tag -a v0.2.0 -m "What changed (these become the release notes)"
+#   git push origin v0.2.0
+#
+# A tag with a hyphen (v0.2.0-rc1) makes a pre-release: its firmware is
+# offered, but apps don't update to it.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  ESPFLASH_VERSION: v4.6.0  # bundled in the app; bump deliberately, with a test flash
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the tag itself (checkout drops an annotated tag's message)
+        run: git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - name: The serial protocol is recorded (tools/protocol.py says how to fix this)
+        run: python3 tools/protocol.py check
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - run: cargo build --release
+      - name: Release files
+        run: |
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.txt
+          python3 tools/release.py assets --tag "$GITHUB_REF_NAME" --out release --notes-file notes.txt
+          cp notes.txt release/notes.txt
+          cp target/riscv32imc-unknown-none-elf/release/acc3l3rator acc3l3rator.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elf
+          path: acc3l3rator.elf
+
+  windows:
+    needs: firmware
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: elf
+          path: fw
+      - name: espflash for Windows
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:ESPFLASH_VERSION -R esp-rs/espflash -p espflash-x86_64-pc-windows-msvc.zip -D espflash
+          Expand-Archive espflash/espflash-x86_64-pc-windows-msvc.zip -DestinationPath espflash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pyinstaller pyserial matplotlib
+      - name: Freeze the app
+        env:
+          FIRMWARE: fw/acc3l3rator.elf
+          ESPFLASH: espflash/espflash.exe
+        run: pyinstaller --noconfirm tools/acc3l3rator.spec
+      - name: Check the bundle
+        shell: pwsh
+        run: |
+          # espflash.exe links VCRUNTIME140.dll, which a clean Windows may lack:
+          # it must sit beside espflash.exe in the bundle.
+          foreach ($f in "espflash.exe", "VCRUNTIME140.dll", "partitions.csv", "version.txt", "firmware/acc3l3rator.elf") {
+            if (-not (Test-Path "dist/acc3l3rator/_internal/$f")) { throw "missing from the bundle: $f" }
+          }
+          dist/acc3l3rator/_internal/espflash.exe --version
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          choco install innosetup --no-progress -y
+          iscc /DAppVersion=$version installer/acc3l3rator.iss
+          python tools/release.py sha256 "dist/acc3l3rator-setup-$version.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/acc3l3rator-setup-*
+
+  publish:
+    needs: [firmware, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes-file out/firmware/notes.txt $pre \
+            out/firmware/manifest.json out/firmware/partitions.csv out/firmware/acc3l3rator-*.elf \
+            out/installer/acc3l3rator-setup-*

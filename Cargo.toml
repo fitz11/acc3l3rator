@@ -4,6 +4,12 @@ name         = "acc3l3rator"
 rust-version = "1.95"
 version      = "0.1.0"
 
+# Read by tools/release.py for each release's manifest.json.
+[package.metadata.acc3l3rator]
+# The oldest desktop app that can drive this firmware. The storage format and
+# protocol numbers are in src/config.rs.
+min-app = "0.1.0"
+
 [[bin]]
 name = "acc3l3rator"
 path = "./src/bin/main.rs"
