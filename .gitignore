@@ -38,3 +38,7 @@ acc3l3rator.config
 # PyInstaller output (tools/acc3l3rator.spec)
 /build/
 /dist/
+
+# FreeCAD backups, written next to the design files in CAD/
+*.FCBak
+*.FCStd1
