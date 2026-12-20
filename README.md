@@ -69,6 +69,31 @@ runs are not saved. Reflashing does not erase stored runs.
 
 Up to 8 runs are kept; when all slots are full the oldest is replaced.
 
+## Desktop app
+
+`tools/gui.py` does all of this in one window: flash the firmware, watch
+the console and a live sensor chart, download runs, and plot them.
+
+```sh
+uv run tools/gui.py                      # fetches pyserial + matplotlib itself
+# or: pip install pyserial matplotlib && python3 tools/gui.py
+```
+
+- **Monitor**: the board's console, quick commands, and a live readout of
+  forward acceleration against the launch trigger.
+- **Runs**: the runs on the board. Double-click one to download it as CSV
+  (to `runs/` by default) and plot it. A download takes about 20 s.
+- **Plot**: any of the axes, plus speed, 60 ft and ⅛ mile *estimated* by
+  integrating forward acceleration. Tick "Overlay runs" to compare passes.
+- **Flash**: builds and flashes with `partitions.csv`. Stored runs survive.
+
+**Restart board (re-arm)** restarts the logger so it records the next run,
+without unplugging it. Opening the port restarts the board too.
+
+If the fonts look blocky, that Python's Tk has no font smoothing (true of
+Pythons installed by uv or mise on Linux). Use the system one:
+`uv run --python /usr/bin/python3 tools/gui.py`.
+
 ## Getting the data
 
 Plug the board into a laptop. With `espflash monitor` (or any serial

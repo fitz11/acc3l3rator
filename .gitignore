@@ -27,3 +27,6 @@ target/
 
 # Python bytecode
 __pycache__/
+
+# Runs downloaded by tools/gui.py
+runs/
