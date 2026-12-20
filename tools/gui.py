@@ -384,7 +384,7 @@ def check_settings(raw: dict) -> tuple[dict, dict[str, str]]:
     choice("sample_rate_hz", int, SAMPLE_RATES, "must be 100, 125, 200 or 250")
     choice("accel_range_g", int, ACCEL_RANGES_G, "must be 2, 4, 8 or 16")
     number("run_samples", int, *RUN_SAMPLES_LIMITS, "must be 1000 to 12000")
-    number("pre_trigger_samples", int, 0, RUN_SAMPLES_LIMITS[1], "must be 0 or more")
+    number("pre_trigger_samples", int, 0, RUN_SAMPLES_LIMITS[1] // 2, "must be 0 to 6000")
     choice("trigger_mode", str, TRIGGER_MODES, "must be horizontal or forward")
     number("trigger_threshold_g", float, *THRESHOLD_LIMITS_G, "must be 0.05 to 2.0")
     number("trigger_hold_ms", int, *HOLD_LIMITS_MS, "must be 10 to 1000")
@@ -455,6 +455,23 @@ def find_tool(name: str) -> str | None:
     exe = name + (".exe" if os.name == "nt" else "")
     candidate = Path.home() / ".cargo" / "bin" / exe
     return str(candidate) if candidate.exists() else None
+
+
+def build_unavailable() -> str:
+    """Why this machine can't build the firmware, or "" if it can.
+
+    Building needs the firmware source and Rust installed through rustup:
+    rustup reads rust-toolchain.toml and fetches the compiler and the
+    ESP32-C3 target on first use. A packaged copy of the app (PyInstaller
+    sets `sys.frozen`) has neither and flashes the firmware it came with."""
+    if getattr(sys, "frozen", False):
+        return "this copy of the app flashes the firmware it came with"
+    if not (ROOT / "Cargo.toml").is_file() or not (ROOT / "src").is_dir():
+        return "the firmware source isn't on this computer"
+    missing = [t for t in ("cargo", "rustup") if not find_tool(t)]
+    if missing:
+        return f"Rust isn't installed ({' and '.join(missing)} not found; see rustup.rs)"
+    return ""
 
 
 def port_label(p) -> str:
@@ -1885,10 +1902,18 @@ class App(tk.Tk):
         ttk.Entry(fw, textvariable=self.elf_var).grid(row=0, column=1, sticky="ew", padx=6)
         ttk.Button(fw, text="Browse...", command=self._pick_elf).grid(row=0, column=2)
 
-        self.build_var = tk.BooleanVar(value=(ROOT / "Cargo.toml").exists())
-        ttk.Checkbutton(fw, text="Build first (cargo build --release)", variable=self.build_var).grid(
-            row=1, column=1, sticky="w", pady=(6, 0)
-        )
+        # Greyed out, with the reason, where the firmware can't be built.
+        self.build_blocked = build_unavailable()
+        self.build_var = tk.BooleanVar(value=not self.build_blocked)
+        build_row = ttk.Frame(fw)
+        build_row.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.build_check = ttk.Checkbutton(build_row, text="Build first (cargo build --release)",
+                                           variable=self.build_var)
+        self.build_check.pack(anchor="w")
+        if self.build_blocked:
+            self.build_check.state(["disabled"])
+            ttk.Label(build_row, text=f"Off: {self.build_blocked}.", style="Hint.TLabel",
+                      wraplength=380, justify="left").pack(anchor="w", padx=(22, 0))
         self.reconnect_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(fw, text="Connect to the board afterwards", variable=self.reconnect_var).grid(
             row=2, column=1, sticky="w"
@@ -2121,15 +2146,17 @@ class App(tk.Tk):
             return
         p, espflash = tools
         steps = []
-        if self.build_var.get():
+        build = self.build_var.get() and not self.build_blocked
+        if build:
             cargo = find_tool("cargo")
             if not cargo:
                 messagebox.showerror("cargo not found", "Install Rust (rustup.rs), or untick 'Build first'.")
                 return
             steps.append([cargo, "build", "--release"])
         elf = self.elf_var.get()
-        if not self.build_var.get() and not Path(elf).is_file():
-            messagebox.showerror("No firmware", f"{elf} doesn't exist. Build it first.")
+        if not build and not Path(elf).is_file():
+            how = "Build it first." if not self.build_blocked else "Pick the firmware file with Browse."
+            messagebox.showerror("No firmware", f"{elf} doesn't exist. {how}")
             return
         steps.append([espflash, "flash", "--chip", "esp32c3", "--partition-table", str(PARTITIONS),
                       "--port", p.device, "--non-interactive", elf])

@@ -44,6 +44,11 @@ def test_text_values_from_the_form():
     ("trigger_hold_ms", "5", "must be 10 to 1000"),
     ("forward_axis", "x", "must be like +x or -z"),
     ("led_brightness", "0", "must be 10 to 255"),
+    ("pre_trigger_samples", "200000", "must be 0 to 6000"),
+    ("run_samples", "12000.5", "not a whole number"),
+    ("run_samples", "1e5", "not a whole number"),
+    ("trigger_threshold_g", "nan", "must be 0.05 to 2.0"),
+    ("trigger_threshold_g", "inf", "must be 0.05 to 2.0"),
 ])
 def test_out_of_range(key, value, why):
     _values, errors = gui.check_settings(gui.DEFAULT_SETTINGS | {key: value})
@@ -166,5 +171,83 @@ def test_settings_form(tmp_path, monkeypatch):
     try:
         assert app.setting_vars["sample_rate_hz"].get() == "100"
         assert app.setting_vars["led_brightness"].get() == "60"
+    finally:
+        app.destroy()
+
+
+def test_no_setting_needs_more_than_the_board_has(tmp_path, monkeypatch):
+    """250 Hz with 200,000 samples per run (3.2 MB) must never reach the board: the run
+    buffer and a flash slot hold 12,000 samples (192,000 bytes), whatever the rate."""
+    values, errors = gui.check_settings(gui.DEFAULT_SETTINGS | {"sample_rate_hz": 250, "run_samples": 200_000})
+    assert errors == {"run_samples": "must be 1000 to 12000"} and "run_samples" not in values
+    assert gui.RUN_SAMPLES_LIMITS[1] * 16 <= 0x3_0000 - 0x1000  # one run fits a flash slot
+
+    monkeypatch.setattr(gui, "SETTINGS_FILE", tmp_path / "acc3l3rator.config")
+    shown = []
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda _title, msg: shown.append(msg))
+    app = gui.App()
+    app.withdraw()
+    try:
+        app.setting_vars["sample_rate_hz"].set("250")
+        app.setting_vars["run_samples"].set("200000")
+        assert app.write_settings_btn.instate(["disabled"])
+        assert app.timing_var.get() == ""
+
+        class Port:
+            device = "/dev/ttyTEST"
+        assert app._settings_step("espflash", Port()) is None  # what Flash and Write both use
+        assert shown == ["Samples per run: must be 1000 to 12000."]
+        assert not gui.SETTINGS_FILE.exists()
+    finally:
+        app.destroy()
+
+
+def test_build_available_here():
+    """This machine has the source and Rust, so building is offered."""
+    assert gui.build_unavailable() == ""
+
+
+@pytest.mark.parametrize("case, why", [
+    ("packaged", "this copy of the app flashes the firmware it came with"),
+    ("no source", "the firmware source isn't on this computer"),
+    ("no rust", "Rust isn't installed (cargo and rustup not found; see rustup.rs)"),
+    ("no rustup", "Rust isn't installed (rustup not found; see rustup.rs)"),
+])
+def test_build_unavailable(tmp_path, monkeypatch, case, why):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "Cargo.toml").write_text("[package]\n")
+    monkeypatch.setattr(gui, "ROOT", tmp_path)
+    if case == "packaged":
+        monkeypatch.setattr(gui.sys, "frozen", True, raising=False)
+    elif case == "no source":
+        (tmp_path / "Cargo.toml").unlink()
+    elif case == "no rust":
+        monkeypatch.setattr(gui, "find_tool", lambda name: None)
+    elif case == "no rustup":
+        monkeypatch.setattr(gui, "find_tool", lambda name: None if name == "rustup" else f"/bin/{name}")
+    assert gui.build_unavailable() == why
+
+
+def test_build_option_greyed_out(tmp_path, monkeypatch):
+    """Without the source (an app with only the build artifacts), Build first is off and greyed out."""
+    monkeypatch.setattr(gui, "SETTINGS_FILE", tmp_path / "acc3l3rator.config")
+    monkeypatch.setattr(gui, "ROOT", tmp_path)  # no Cargo.toml here
+    app = gui.App()
+    app.withdraw()
+    try:
+        assert app.build_blocked == "the firmware source isn't on this computer"
+        assert app.build_var.get() is False
+        assert app.build_check.instate(["disabled"])
+        hint = [w.cget("text") for w in app.build_check.master.winfo_children() if w is not app.build_check]
+        assert hint == ["Off: the firmware source isn't on this computer."]
+    finally:
+        app.destroy()
+
+    monkeypatch.undo()  # back to this repo, where building works
+    monkeypatch.setattr(gui, "SETTINGS_FILE", tmp_path / "acc3l3rator.config")
+    app = gui.App()
+    app.withdraw()
+    try:
+        assert app.build_var.get() is True and not app.build_check.instate(["disabled"])
     finally:
         app.destroy()
