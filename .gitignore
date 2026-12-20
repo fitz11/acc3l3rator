@@ -30,3 +30,4 @@ __pycache__/
 
 # Runs downloaded by tools/gui.py
 runs/
+.pytest_cache/

@@ -85,10 +85,20 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
   (to `runs/` by default) and plot it. A download takes about 20 s.
 - **Plot**: any of the axes, plus speed, 60 ft and ⅛ mile *estimated* by
   integrating forward acceleration. Tick "Overlay runs" to compare passes.
+  The **inferred forward** chart works out which way the car points from
+  the run itself, so the board can sit askew: it takes gravity from the
+  second before launch, then finds the direction the car accelerated in
+  during the first 4 s (a drag car goes straight). It shades accelerating
+  green and braking red, and speed uses this axis when the fit is clear.
+  It is not trusted (and says why) when the launch had too much sideways
+  motion, or the sensor rotated, which means it isn't mounted firmly.
 - **Flash**: builds and flashes with `partitions.csv`. Stored runs survive.
 
 **Restart board (re-arm)** restarts the logger so it records the next run,
 without unplugging it. Opening the port restarts the board too.
+
+Tests for the forward-axis inference:
+`uv run --with pytest --with pyserial --with matplotlib pytest tools/test_forward.py`.
 
 If the fonts look blocky, that Python's Tk has no font smoothing (true of
 Pythons installed by uv or mise on Linux). Use the system one:

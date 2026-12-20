@@ -129,6 +129,7 @@ STATE_COLORS = {
 }
 
 SERIES = {
+    "inferred": ("inferred forward", "inferred"),
     "fwd_g": ("forward", "accel"),
     "ax_g": ("accel x", "accel"),
     "ay_g": ("accel y", "accel"),
@@ -138,7 +139,12 @@ SERIES = {
     "gz_dps": ("gyro z", "gyro"),
     "speed": ("speed (est.)", "speed"),
 }
-GROUP_LABELS = {"accel": "acceleration (g)", "gyro": "rotation (°/s)", "speed": "speed (mph, est.)"}
+GROUP_LABELS = {
+    "inferred": "inferred forward (g)",
+    "accel": "acceleration (g)",
+    "gyro": "rotation (°/s)",
+    "speed": "speed (mph, est.)",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -271,14 +277,128 @@ def port_label(p) -> str:
 
 
 @dataclass
+class ForwardFit:
+    """The car's forward direction, inferred from a run, in sensor axes."""
+
+    vector: object  # unit vector (x, y, z), horizontal
+    gravity: object  # the at-rest reading (g), pointing up
+    fit: float  # share of horizontal acceleration along `vector`, 0..1
+    accel: object  # acceleration along `vector` per sample (g), gravity removed
+    smooth: object  # `accel` averaged over SMOOTH_S
+    off_deg: float | None  # angle from the configured forward axis
+    tilt_deg: float  # how far the sensor's z axis is from vertical
+    rotation_dps: float  # typical rotation rate while fitting
+
+    @property
+    def doubt(self) -> str:
+        """Why not to rely on this fit, or "" when it is sound."""
+        if self.rotation_dps > MAX_ROTATION_DPS:
+            # Gravity was measured before launch: once the sensor turns, part
+            # of it shows up as false horizontal acceleration.
+            return f"the sensor rotated during the launch ({self.rotation_dps:.0f}°/s); is it mounted firmly?"
+        if self.fit < MIN_FIT:
+            return "too much sideways motion during the launch."
+        return ""
+
+    @property
+    def confident(self) -> bool:
+        return not self.doubt
+
+    def describe(self) -> str:
+        fx, fy, fz = self.vector
+        text = f"forward ~ {fx:+.2f} x {fy:+.2f} y {fz:+.2f} z"
+        if self.off_deg is not None:
+            text += f", {self.off_deg:.0f}° off the configured axis"
+        return text + f", fit {self.fit:.0%}"
+
+
+@dataclass
 class Run:
     name: str
     path: Path
     meta: dict
     data: dict  # column name -> numpy array
+    forward: ForwardFit | None = None
+    forward_error: str = ""
+    speed_source: str = ""  # which acceleration the speed estimate integrates
     t_pos: object = None  # t >= 0
     speed_mph: object = None
     dist_ft: object = None
+
+
+# Forward-axis inference.
+REST_BEFORE_S = -0.05  # samples before this are "at rest" (launch is t = 0)
+MOTION_G = 0.05  # horizontal acceleration below this is treated as noise
+LAUNCH_WINDOW_S = 1.0  # the launch, which sets which way is forward
+FIT_WINDOW_S = 4.0  # fit the axis here: a drag car goes straight, before any turn-off
+SMOOTH_S = 0.1  # averaging window for the acceleration curve
+MIN_FIT = 0.8  # below this the direction is too unclear to rely on
+MAX_ROTATION_DPS = 15.0  # a rigidly mounted logger turns slower than this during a launch
+
+
+def infer_forward(run: Run) -> ForwardFit:
+    """Finds which way the car points, in the sensor's axes, from the run
+    itself, so the board can be mounted askew.
+
+    The at-rest reading before launch is gravity. With it removed, what is
+    left is the car's own acceleration. In the first seconds after launch a
+    drag car goes straight, so its horizontal part points along the car: the
+    direction that carries most of it is the forward axis, and the launch
+    says which way along it is forward. Later in the recording (turn-off,
+    drive back) cornering would mislead the fit, so it is left out. Raises
+    ValueError when the run can't tell.
+    """
+    d = run.data
+    if not all(c in d for c in ("ax_g", "ay_g", "az_g")):
+        raise ValueError("the run has no raw x/y/z acceleration")
+    t = d["t_s"]
+    acc = np.column_stack([d["ax_g"], d["ay_g"], d["az_g"]])
+
+    rest = t < REST_BEFORE_S
+    if rest.sum() >= 25:
+        gravity = acc[rest].mean(axis=0)
+    elif "bias_g" in run.meta:
+        gravity = np.array([float(v) for v in run.meta["bias_g"].split(",")])
+    else:
+        raise ValueError("no at-rest data before launch to find gravity")
+    up = gravity / np.linalg.norm(gravity)
+
+    moving_accel = acc - gravity
+    horizontal = moving_accel - np.outer(moving_accel @ up, up)
+    in_fit = (t >= 0) & (t < FIT_WINDOW_S)
+    moving = in_fit & (np.linalg.norm(horizontal, axis=1) > MOTION_G)
+    if moving.sum() < 25:
+        raise ValueError("too little motion after launch to find the forward axis")
+
+    # The direction through the origin that carries most of the horizontal
+    # acceleration: the top eigenvector of its second-moment matrix.
+    h = horizontal[moving]
+    eigvals, eigvecs = np.linalg.eigh(h.T @ h)
+    forward = eigvecs[:, -1]
+    fit = float(eigvals[-1] / max(eigvals[-1] + eigvals[-2], 1e-12))
+
+    launch = (t >= 0) & (t < LAUNCH_WINDOW_S)
+    if (horizontal[launch] @ forward).sum() < 0:
+        forward = -forward
+
+    along = moving_accel @ forward
+    rate = float(run.meta.get("sample_rate_hz") or 1 / np.median(np.diff(t)))
+    width = max(1, round(SMOOTH_S * rate))
+    smooth = np.convolve(along, np.ones(width) / width, mode="same")
+
+    off_deg = None
+    axis = run.meta.get("forward_axis", "")
+    if len(axis) == 2 and axis[1] in "xyz":
+        configured = np.zeros(3)
+        configured["xyz".index(axis[1])] = -1.0 if axis[0] == "-" else 1.0
+        off_deg = float(np.degrees(np.arccos(np.clip(forward @ configured, -1, 1))))
+    tilt_deg = float(np.degrees(np.arccos(min(1.0, abs(up[2])))))
+    rotation_dps = 0.0
+    if all(c in d for c in ("gx_dps", "gy_dps", "gz_dps")):
+        gyro = np.column_stack([d["gx_dps"], d["gy_dps"], d["gz_dps"]])
+        still = gyro[rest].mean(axis=0) if rest.sum() >= 25 else 0.0  # gyro offset
+        rotation_dps = float(np.sqrt(np.mean(np.sum((gyro[in_fit] - still) ** 2, axis=1))))
+    return ForwardFit(forward, gravity, fit, along, smooth, off_deg, tilt_deg, rotation_dps)
 
 
 def load_run_csv(path: Path) -> Run:
@@ -309,18 +429,28 @@ def load_run_csv(path: Path) -> Run:
     data = {c: arr[:, i] for i, c in enumerate(cols)}
     name = f"run {meta['run_id']}" if "run_id" in meta else path.stem
     run = Run(name, path, meta, data)
-    if "fwd_g" in data:
-        derive_speed(run)
+    try:
+        run.forward = infer_forward(run)
+    except ValueError as e:
+        run.forward_error = str(e)
+    derive_speed(run)
     return run
 
 
 def derive_speed(run: Run) -> None:
     """Integrates forward acceleration from launch (t = 0) into speed and
-    distance. Small errors add up, so treat these as estimates."""
+    distance, along the inferred axis when it is clear, else the configured
+    one. Small errors add up, so treat these as estimates."""
+    if run.forward is not None and run.forward.confident:
+        accel, run.speed_source = run.forward.accel, "inferred axis"
+    elif "fwd_g" in run.data:
+        accel, run.speed_source = run.data["fwd_g"], "configured axis"
+    else:
+        return
     t = run.data["t_s"]
     keep = t >= 0
     tt = t[keep]
-    a = run.data["fwd_g"][keep] * G
+    a = accel[keep] * G
     if len(tt) < 2:
         return
     dt = np.diff(tt)
@@ -332,9 +462,17 @@ def derive_speed(run: Run) -> None:
 def run_stats(run: Run) -> str:
     d = run.data
     parts = []
-    if "fwd_g" in d:
+    t_all = d["t_s"]
+    if run.forward is not None and run.forward.confident:
+        # Peaks of the averaged curve, as the inferred-forward chart marks them.
+        after = np.flatnonzero(t_all >= 0)
+        a = run.forward.smooth[after]
+        i, j = after[np.argmax(a)], after[np.argmin(a)]
+        parts.append(f"peak {run.forward.smooth[i]:+.2f} g at {t_all[i]:.2f} s")
+        parts.append(f"peak braking {run.forward.smooth[j]:+.2f} g at {t_all[j]:.2f} s")
+    elif "fwd_g" in d:
         i = int(np.argmax(d["fwd_g"]))
-        parts.append(f"peak {d['fwd_g'][i]:+.2f} g at {d['t_s'][i]:.2f} s")
+        parts.append(f"peak {d['fwd_g'][i]:+.2f} g at {t_all[i]:.2f} s")
     if run.speed_mph is not None:
         t, v, x = run.t_pos, run.speed_mph, run.dist_ft
 
@@ -348,11 +486,18 @@ def run_stats(run: Run) -> str:
         if len(eighth):
             k = eighth[0]
             parts.append(f"1/8 mile {t[k]:.2f} s @ {v[k]:.0f} mph")
-        parts.append(f"top speed {v.max():.0f} mph")
+        parts.append(f"top speed {v.max():.0f} mph ({run.speed_source})")
     gaps = run.meta.get("gaps")
     if gaps and gaps != "0":
         parts.append(f"WARNING: {gaps} missed-sample gaps")
-    return f"{run.name}:  " + "   ·   ".join(parts)
+    lines = [f"{run.name}:  " + "   ·   ".join(parts)]
+    f = run.forward
+    if f is not None:
+        note = "" if f.confident else f"\n    not relied on: {f.doubt} Speed uses the configured axis."
+        lines.append(f"    {f.describe()}, sensor tilted {f.tilt_deg:.0f}° from level{note}")
+    elif run.forward_error:
+        lines.append(f"    forward axis not inferred: {run.forward_error}")
+    return "\n".join(lines)
 
 
 def unique_path(folder: Path, stem: str, content: str) -> Path:
@@ -871,7 +1016,7 @@ class App(tk.Tk):
         pick = ttk.Frame(tab)
         pick.grid(row=1, column=0, sticky="ew", pady=6)
         self.series_vars = {}
-        defaults = {"fwd_g", "speed"}
+        defaults = {"inferred", "speed"}
         last_group = None
         for key, (label, group) in SERIES.items():
             if last_group and group != last_group:
@@ -961,6 +1106,9 @@ class App(tk.Tk):
         for ax, (group, keys) in zip(axes, groups.items()):
             for run in self.runs:
                 for k in keys:
+                    if k == "inferred":
+                        self._plot_inferred(ax, run, many)
+                        continue
                     if k == "speed":
                         if run.speed_mph is None:
                             continue
@@ -980,12 +1128,44 @@ class App(tk.Tk):
             ax.grid(alpha=0.25)
             if ax.lines:
                 ax.legend(fontsize=8, loc="upper right")
+            elif group == "inferred":
+                why = "; ".join(f"{r.name}: {r.forward_error}" for r in self.runs if r.forward_error)
+                ax.text(0.5, 0.5, f"Can't infer the forward axis ({why})." if why else "",
+                        transform=ax.transAxes, ha="center", va="center", color="#888888", fontsize=9)
         axes[-1].set_xlabel("time from launch (s)")
         title = ", ".join(r.name for r in self.runs)
         axes[0].set_title(title, fontsize=10, loc="left")
         self.canvas.draw_idle()
         self.toolbar.update()
         self.stats_var.set("\n".join(run_stats(r) for r in self.runs))
+
+    @staticmethod
+    def _plot_inferred(ax, run: Run, many: bool) -> None:
+        """Acceleration along the inferred forward axis: green where the car
+        speeds up, red where it slows down."""
+        f = run.forward
+        if f is None:
+            return
+        t = run.data["t_s"]
+        if many:
+            ax.plot(t, f.smooth, lw=1.1, label=f"{run.name} · inferred forward")
+            return
+        ax.plot(t, f.accel, color="#9e9e9e", lw=0.5, alpha=0.6, label="raw")
+        ax.fill_between(t, f.smooth, 0, where=f.smooth >= 0, interpolate=True,
+                        color="#2e7d32", alpha=0.22, lw=0, label="accelerating")
+        ax.fill_between(t, f.smooth, 0, where=f.smooth < 0, interpolate=True,
+                        color="#c62828", alpha=0.22, lw=0, label="decelerating")
+        ax.plot(t, f.smooth, color="#1565c0", lw=1.3, label=f"{SMOOTH_S:g} s average")
+        after = np.flatnonzero(t >= 0)
+        if len(after):
+            seg = f.smooth[after]
+            for idx, va, dy in ((after[np.argmax(seg)], "bottom", 6), (after[np.argmin(seg)], "top", -6)):
+                ax.plot(t[idx], f.smooth[idx], "o", color="#1565c0", ms=4)
+                ax.annotate(f"{f.smooth[idx]:+.2f} g at {t[idx]:.2f} s", (t[idx], f.smooth[idx]),
+                            textcoords="offset points", xytext=(6, dy), va=va, fontsize=8)
+        if not f.confident:
+            ax.text(0.01, 0.04, f"Unreliable: {f.doubt}", transform=ax.transAxes,
+                    fontsize=8, color="#b00020")
 
     # -- Flash tab ------------------------------------------------------------
 
