@@ -136,6 +136,33 @@ If the fonts look blocky, that Python's Tk has no font smoothing (true of
 Pythons installed by uv or mise on Linux). Use the system one:
 `uv run --python /usr/bin/python3 tools/gui.py`.
 
+### Running it without the repo
+
+Run from this repo, the app keeps everything here: firmware from
+`target/`, runs in `runs/`, settings in `acc3l3rator.config`. Anywhere else
+it uses the user's own folders:
+
+| | In the repo | Packaged, or away from the repo |
+| --- | --- | --- |
+| Runs | `runs/` | `Documents/acc3l3rator/runs` |
+| Last settings written | `acc3l3rator.config` | `%LOCALAPPDATA%\acc3l3rator` (Windows), `~/.config/acc3l3rator` (Linux), `~/Library/Application Support/acc3l3rator` (macOS) |
+| Firmware, `partitions.csv`, espflash | the repo, `target/`, `PATH` | inside the app |
+
+To package it as a folder that runs with no Python, Rust or espflash
+installed, build the firmware, then freeze the app on the OS it is for
+(PyInstaller can't cross-compile):
+
+```sh
+cargo build --release
+uv run --with pyinstaller --with pyserial --with matplotlib \
+    pyinstaller --noconfirm tools/acc3l3rator.spec
+```
+
+That gives `dist/acc3l3rator/`, with `acc3l3rator` (`.exe` on Windows) to
+start it. It carries the firmware it was built with and flashes that; Build
+first is greyed out. See `docs/windows-app-design.md` for the installer and
+release plan.
+
 ## Getting the data
 
 Plug the board into a laptop. With `espflash monitor` (or any serial

@@ -34,3 +34,7 @@ runs/
 
 # Board settings last written by tools/gui.py
 acc3l3rator.config
+
+# PyInstaller output (tools/acc3l3rator.spec)
+/build/
+/dist/

@@ -12,6 +12,10 @@ Needs Tk, which ships with Python (on some Linux distributions it is a
 separate `python3-tk` / `tk` package). Flashing also needs `espflash`, and
 `cargo` if you build before flashing.
 
+Run from the repo, it keeps everything in the repo. Packaged with
+`tools/acc3l3rator.spec`, or run away from the repo, it puts runs in
+Documents/acc3l3rator/runs and settings in the user's app-data folder.
+
 Only one program can hold the serial port: close `espflash monitor` and
 `tools/capture.py` first.
 """
@@ -39,7 +43,7 @@ def _point_tk_at_its_library() -> None:
     """Python builds that bundle Tcl/Tk (python-build-standalone, which uv and
     mise install) can't find it from inside a virtualenv, such as the one
     `uv run` makes. Point Tk at the base install's copy."""
-    if "TCL_LIBRARY" in os.environ:
+    if "TCL_LIBRARY" in os.environ or getattr(sys, "frozen", False):  # PyInstaller sets its own
         return
     lib = Path(sys.base_prefix) / "lib"
     for tcl in sorted(lib.glob("tcl[89].*"), reverse=True):
@@ -73,11 +77,88 @@ try:
 except ImportError:
     HAVE_MPL = False
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ELF = ROOT / "target" / "riscv32imc-unknown-none-elf" / "release" / "acc3l3rator"
+# Where things live. Three ways to run the app:
+#  - from a checkout of the repo: everything in the repo, as a developer expects
+#    (firmware from target/, runs in runs/, settings in acc3l3rator.config);
+#  - packaged with PyInstaller (sys.frozen): partitions.csv, the firmware and
+#    espflash ship inside the app; runs and settings go to the user's folders;
+#  - this script on its own, away from the repo: like packaged, but with the
+#    tools found on PATH.
+FROZEN = bool(getattr(sys, "frozen", False))
+# The files that ship with the app: the repo checkout, or PyInstaller's bundle folder.
+ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) if FROZEN else Path(__file__).resolve().parent.parent
+IN_REPO = not FROZEN and (ROOT / "Cargo.toml").is_file()
+APP_NAME = "acc3l3rator"
+
+
+def user_data_dir() -> Path:
+    """Where the app keeps its own files, outside any install folder, so they
+    survive reinstalls and updates."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = str(Path.home() / "Library" / "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / APP_NAME
+
+
+def documents_dir() -> Path:
+    """The user's Documents folder, wherever it really is (OneDrive can move
+    it on Windows, and Linux desktops can rename it)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import uuid
+            from ctypes import wintypes
+
+            folder_id = uuid.UUID("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")  # FOLDERID_Documents
+            guid = (ctypes.c_byte * 16).from_buffer_copy(folder_id.bytes_le)
+            out = ctypes.c_wchar_p()
+            shell32 = ctypes.windll.shell32
+            shell32.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE,
+                                                     ctypes.POINTER(ctypes.c_wchar_p)]
+            if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0:
+                path = out.value
+                ctypes.windll.ole32.CoTaskMemFree(out)
+                if path:
+                    return Path(path)
+        except (OSError, AttributeError, ValueError):
+            pass
+    elif sys.platform != "darwin":
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        try:
+            for line in (config / "user-dirs.dirs").read_text(encoding="utf-8").splitlines():
+                m = re.match(r'\s*XDG_DOCUMENTS_DIR="(.*)"\s*$', line)
+                if m:
+                    path = Path(m.group(1).replace("$HOME", str(Path.home())))
+                    if path != Path.home():  # a desktop with no Documents folder points it at home
+                        return path
+        except OSError:
+            pass
+    return Path.home() / "Documents"
+
+
 PARTITIONS = ROOT / "partitions.csv"
-SETTINGS_FILE = ROOT / "acc3l3rator.config"  # the settings last written, reloaded at start
-RUNS_DIR = ROOT / "runs"
+if FROZEN:
+    DEFAULT_ELF = ROOT / "firmware" / f"{APP_NAME}.elf"
+else:
+    DEFAULT_ELF = ROOT / "target" / "riscv32imc-unknown-none-elf" / "release" / APP_NAME
+if IN_REPO:
+    SETTINGS_FILE = ROOT / "acc3l3rator.config"  # the settings last written, reloaded at start
+    FILES_DIR = ROOT  # where file dialogs start
+else:
+    SETTINGS_FILE = user_data_dir() / "acc3l3rator.config"
+    FILES_DIR = documents_dir() / APP_NAME
+RUNS_DIR = FILES_DIR / "runs"
+
+
+def existing_dir(path: Path) -> str:
+    """`path`, or its nearest folder that exists: where a file dialog can start."""
+    path = path.expanduser()
+    while not path.is_dir() and path != path.parent:
+        path = path.parent
+    return str(path if path.is_dir() else Path.home())
 
 ESPRESSIF_VID = 0x303A
 BAUD = 115200
@@ -441,11 +522,15 @@ def run_timing(values: dict) -> str:
 
 def partition_offset(table: Path, name: str) -> int:
     """The flash offset of partition `name` in an ESP-IDF partition CSV."""
-    for line in table.read_text().splitlines():
+    for line in table.read_text(encoding="utf-8").splitlines():
         cols = [c.strip() for c in line.split("#", 1)[0].split(",")]
         if len(cols) >= 5 and cols[0] == name:
             return int(cols[3], 0)
     raise ValueError(f"{table.name} has no `{name}` partition")
+
+
+# On Windows, a console program started from a windowed app opens a console window of its own.
+NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def find_tool(name: str) -> str | None:
@@ -455,6 +540,14 @@ def find_tool(name: str) -> str | None:
     exe = name + (".exe" if os.name == "nt" else "")
     candidate = Path.home() / ".cargo" / "bin" / exe
     return str(candidate) if candidate.exists() else None
+
+
+def find_espflash() -> str | None:
+    """The espflash that ships with a packaged app, else the one installed."""
+    bundled = ROOT / ("espflash.exe" if os.name == "nt" else "espflash")
+    if FROZEN and bundled.is_file():
+        return str(bundled)
+    return find_tool("espflash")
 
 
 def build_unavailable() -> str:
@@ -618,7 +711,7 @@ def load_run_csv(path: Path) -> Run:
     header: list[str] = []
     cols: list[str] | None = None
     rows: list[list[float]] = []
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("==="):
@@ -908,7 +1001,7 @@ def unique_path(folder: Path, stem: str, content: str) -> Path:
         if not path.exists():
             return path
         try:
-            if path.read_text() == content:
+            if path.read_text(encoding="utf-8", errors="replace") == content:
                 return path
         except OSError:
             pass
@@ -1431,7 +1524,7 @@ class App(tk.Tk):
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def _pick_runs_dir(self) -> None:
-        d = filedialog.askdirectory(initialdir=self.runs_dir_var.get() or str(ROOT))
+        d = filedialog.askdirectory(initialdir=existing_dir(Path(self.runs_dir_var.get() or RUNS_DIR)))
         if d:
             self.runs_dir_var.set(d)
 
@@ -1487,7 +1580,7 @@ class App(tk.Tk):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path = unique_path(folder, f"run_{run_id}", content)
-            path.write_text(content)
+            path.write_text(content, encoding="utf-8")
         except OSError as e:
             messagebox.showerror("Couldn't save the run", str(e))
             return
@@ -1587,7 +1680,7 @@ class App(tk.Tk):
         self.view_mode_var.set(hint.get(str(self.toolbar.mode), ""))
 
     def _open_dialog(self) -> None:
-        initial = self.runs_dir_var.get() if Path(self.runs_dir_var.get()).is_dir() else str(ROOT)
+        initial = existing_dir(Path(self.runs_dir_var.get() or RUNS_DIR))
         paths = filedialog.askopenfilenames(
             initialdir=initial, filetypes=[("Run CSV", "*.csv"), ("All files", "*")]
         )
@@ -2002,7 +2095,7 @@ class App(tk.Tk):
                   justify="left").grid(row=5, column=0, sticky="w", pady=(8, 0))
 
         if SETTINGS_FILE.is_file():
-            self._apply_settings_text(SETTINGS_FILE.read_text(errors="replace"), quiet=True)
+            self._apply_settings_text(SETTINGS_FILE.read_text(encoding="utf-8", errors="replace"), quiet=True)
         self._settings_changed()
 
     def settings_values(self) -> tuple[dict, dict[str, str]]:
@@ -2039,11 +2132,11 @@ class App(tk.Tk):
             self.setting_vars[k].set(str(v))
 
     def _settings_load(self) -> None:
-        p = filedialog.askopenfilename(initialdir=str(SETTINGS_FILE.parent),
+        p = filedialog.askopenfilename(initialdir=existing_dir(FILES_DIR),
                                        filetypes=[("Settings", "*.config"), ("All files", "*")])
         if p:
             try:
-                self._apply_settings_text(Path(p).read_text(errors="replace"))
+                self._apply_settings_text(Path(p).read_text(encoding="utf-8", errors="replace"))
             except OSError as e:
                 messagebox.showerror("Can't read settings", str(e))
 
@@ -2052,11 +2145,11 @@ class App(tk.Tk):
         if errors:
             messagebox.showerror("Settings not valid", self.settings_error_var.get())
             return
-        p = filedialog.asksaveasfilename(initialdir=str(SETTINGS_FILE.parent), initialfile=SETTINGS_FILE.name,
+        p = filedialog.asksaveasfilename(initialdir=existing_dir(FILES_DIR), initialfile=SETTINGS_FILE.name,
                                          defaultextension=".config", filetypes=[("Settings", "*.config")])
         if p:
             try:
-                Path(p).write_text(settings_text(values))
+                Path(p).write_text(settings_text(values), encoding="utf-8")
                 self.status(f"Saved settings to {p}.")
             except OSError as e:
                 messagebox.showerror("Can't save settings", str(e))
@@ -2094,11 +2187,12 @@ class App(tk.Tk):
             return None
         text = settings_text(values)
         try:  # remembered for next time; the board gets a temporary copy
-            SETTINGS_FILE.write_text(text)
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(text, encoding="utf-8")
         except OSError:
             pass
         path = Path(tempfile.gettempdir()) / "acc3l3rator-settings.config"
-        path.write_text(text)
+        path.write_bytes(text.encode())  # the same bytes on every OS: no CRLF on Windows
         return [espflash, "write-bin", "--chip", "esp32c3", "--port", port.device, "--non-interactive",
                 hex(offset), str(path)]
 
@@ -2115,7 +2209,7 @@ class App(tk.Tk):
             self._start_board_job([step], port, "settings")
 
     def _pick_elf(self) -> None:
-        p = filedialog.askopenfilename(initialdir=str(Path(self.elf_var.get()).parent))
+        p = filedialog.askopenfilename(initialdir=existing_dir(Path(self.elf_var.get()).parent))
         if p:
             self.elf_var.set(p)
 
@@ -2132,9 +2226,11 @@ class App(tk.Tk):
         if p is None:
             messagebox.showwarning("No port", "No board found. Plug it in (with a data cable) and press Rescan.")
             return None
-        espflash = find_tool("espflash")
+        espflash = find_espflash()
         if not espflash:
-            messagebox.showerror("espflash not found", "Install it with:\n\ncargo install espflash")
+            how = ("This copy of the app is missing it: reinstall the app." if FROZEN
+                   else "Install it with:\n\ncargo install espflash")
+            messagebox.showerror("espflash not found", how)
             return None
         return p, espflash
 
@@ -2195,7 +2291,8 @@ class App(tk.Tk):
                                                           for i, a in enumerate(cmd)), "cmd"))
             try:
                 proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        creationflags=NO_CONSOLE_WINDOW)
             except OSError as e:
                 self.events.put(("flash_done", f"couldn't start {cmd[0]}: {e}"))
                 return
