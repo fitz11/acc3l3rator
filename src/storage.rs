@@ -25,14 +25,34 @@ const SAMPLES_PER_CHUNK: usize = SCRATCH_SIZE / Sample::SIZE;
 #[derive(Debug)]
 pub enum StoreError {
     PartitionTable(partitions::Error),
-    /// No partition labelled `runlog`: the firmware was flashed without
-    /// `partitions.csv`.
+    /// No partition with the label asked for: the firmware was flashed
+    /// without (this version of) `partitions.csv`.
     NoPartition,
     /// The partition is smaller than one slot.
     TooSmall,
     Flash,
     /// The run does not fit in a slot.
     RunTooLong,
+}
+
+/// Reads the start of the partition labelled `label` (up to the scratch
+/// buffer's size) into `scratch`, and returns how many bytes it read.
+pub fn read_partition_start(
+    flash: &mut FlashStorage<'static>,
+    scratch: &mut [u8; SCRATCH_SIZE],
+    label: &str,
+) -> Result<usize, StoreError> {
+    let table = partitions::read_partition_table(flash, &mut scratch[..PARTITION_TABLE_MAX_LEN])
+        .map_err(StoreError::PartitionTable)?;
+    let entry = table
+        .iter()
+        .find(|p| p.label_as_str() == label)
+        .ok_or(StoreError::NoPartition)?;
+    let (offset, len) = (entry.offset(), (entry.len() as usize).min(SCRATCH_SIZE));
+    flash
+        .read(offset, &mut scratch[..len])
+        .map_err(|_| StoreError::Flash)?;
+    Ok(len)
 }
 
 /// A stored run and where it lives.

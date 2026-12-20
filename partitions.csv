@@ -6,8 +6,14 @@
 # as a SPIFFS filesystem. espflash does not erase it when flashing new
 # firmware, so recorded runs survive reflashing.
 #
-# Name,   Type, SubType, Offset,   Size
-nvs,      data, nvs,     0x9000,   0x6000,
-phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x100000,
-runlog,   data, spiffs,  0x110000, 0x180000,
+# `config` holds the settings as text (see src/settings.rs): the desktop
+# app writes it, or `espflash write-bin 0xe000 acc3l3rator.config`. Like
+# `runlog`, flashing new firmware leaves it alone. It was carved from the
+# end of `nvs`, which this firmware doesn't use.
+#
+# Name,   Type, SubType,   Offset,   Size
+nvs,      data, nvs,       0x9000,   0x5000,
+config,   data, undefined, 0xe000,   0x1000,
+phy_init, data, phy,       0xf000,   0x1000,
+factory,  app,  factory,   0x10000,  0x100000,
+runlog,   data, spiffs,    0x110000, 0x180000,

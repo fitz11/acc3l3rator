@@ -31,3 +31,6 @@ __pycache__/
 # Runs downloaded by tools/gui.py
 runs/
 .pytest_cache/
+
+# Board settings last written by tools/gui.py
+acc3l3rator.config

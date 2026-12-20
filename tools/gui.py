@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -75,6 +76,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ELF = ROOT / "target" / "riscv32imc-unknown-none-elf" / "release" / "acc3l3rator"
 PARTITIONS = ROOT / "partitions.csv"
+SETTINGS_FILE = ROOT / "acc3l3rator.config"  # the settings last written, reloaded at start
 RUNS_DIR = ROOT / "runs"
 
 ESPRESSIF_VID = 0x303A
@@ -93,6 +95,8 @@ LIVE_RE = re.compile(
 RUN_RE = re.compile(r"run\s+(\d+): ([\d.]+) s after launch, (\d+) Hz, (\d+) gaps \(slot (\d+)\)")
 SLOTS_RE = re.compile(r"(\d+) of (\d+) run slots used")
 STATUS_RE = re.compile(r"Status: (\w+)")
+# `Settings (config partition): sample_rate_hz=200 ...`, at boot and on `settings`.
+SETTINGS_RE = re.compile(r"^Settings \(([^)]*)\): (.*\S)\s*$")
 TRIGGER_RE = re.compile(r"trigger ([\d.]+) g(?: (horizontal|forward))?")  # no mode: older firmware, forward
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Emoji and other characters that some Tk builds draw as `\uXXXX`.
@@ -258,6 +262,9 @@ class Link:
         if m:
             put(("runs", self._runs, int(m.group(1)), int(m.group(2))))
             self._runs = []
+        m = SETTINGS_RE.match(line)
+        if m:
+            put(("board_settings", m.group(1), parse_meta(m.group(2))))
         put(("text", line))
 
 
@@ -303,13 +310,142 @@ def recording_config(meta: dict, sections: dict) -> dict:
 
 def describe_config(config: dict) -> list[str]:
     """Readable fields for a run's recording settings, known ones first."""
+    known = {"sample_rate_hz", "accel_range_g", "trigger_mode", "trigger_threshold_g", "trigger_hold_ms"}
     fields = []
-    for k, v in config.items():
-        if k == "sample_rate_hz":
-            fields.insert(0, f"recorded at {v} Hz")
-        else:
-            fields.append(f"{k}={v}")
+    if "sample_rate_hz" in config:
+        fields.append(f"recorded at {config['sample_rate_hz']} Hz")
+    if "accel_range_g" in config:
+        fields.append(f"±{config['accel_range_g']} g")
+    if "trigger_mode" in config:
+        text = f"trigger {config.get('trigger_threshold_g', '?')} g {config['trigger_mode']}"
+        if "trigger_hold_ms" in config:
+            text += f" for {config['trigger_hold_ms']} ms"
+        fields.append(text)
+    fields += [f"{k}={v}" for k, v in config.items() if k not in known]
     return fields
+
+
+# ---------------------------------------------------------------------------
+# Board settings: written as text to the `config` partition, read by the
+# firmware at power-up (src/settings.rs). The limits here mirror the
+# firmware's, which checks again and falls back to defaults on anything bad.
+
+SAMPLE_RATES = (100, 125, 200, 250)
+ACCEL_RANGES_G = (2, 4, 8, 16)
+RUN_SAMPLES_LIMITS = (1_000, 12_000)
+THRESHOLD_LIMITS_G = (0.05, 2.0)
+HOLD_LIMITS_MS = (10, 1_000)
+LED_LIMITS = (10, 255)
+FORWARD_AXES = ("+x", "-x", "+y", "-y", "+z", "-z")
+TRIGGER_MODES = ("horizontal", "forward")
+SETTINGS_PARTITION = "config"
+SETTINGS_MAX_BYTES = 4096
+
+DEFAULT_SETTINGS = {
+    "sample_rate_hz": 200,
+    "accel_range_g": 8,
+    "run_samples": 12_000,
+    "pre_trigger_samples": 200,
+    "trigger_mode": "horizontal",
+    "trigger_threshold_g": 0.25,
+    "trigger_hold_ms": 80,
+    "forward_axis": "+x",
+    "led_brightness": 100,
+}
+
+
+def check_settings(raw: dict) -> tuple[dict, dict[str, str]]:
+    """Converts form or file values (strings are fine) and checks them as the
+    firmware does. Returns the values that passed and a reason for each key
+    that didn't."""
+    values, errors = {}, {}
+
+    def number(key, kind, lo, hi, why):
+        try:
+            v = kind(str(raw[key]).strip())
+        except (KeyError, ValueError):
+            errors[key] = "not a whole number" if kind is int else "not a number"
+            return
+        if not lo <= v <= hi:
+            errors[key] = why
+        else:
+            values[key] = v
+
+    def choice(key, kind, options, why):
+        try:
+            v = kind(str(raw[key]).strip())
+        except (KeyError, ValueError):
+            v = None
+        if v in options:
+            values[key] = v
+        else:
+            errors[key] = why
+
+    choice("sample_rate_hz", int, SAMPLE_RATES, "must be 100, 125, 200 or 250")
+    choice("accel_range_g", int, ACCEL_RANGES_G, "must be 2, 4, 8 or 16")
+    number("run_samples", int, *RUN_SAMPLES_LIMITS, "must be 1000 to 12000")
+    number("pre_trigger_samples", int, 0, RUN_SAMPLES_LIMITS[1], "must be 0 or more")
+    choice("trigger_mode", str, TRIGGER_MODES, "must be horizontal or forward")
+    number("trigger_threshold_g", float, *THRESHOLD_LIMITS_G, "must be 0.05 to 2.0")
+    number("trigger_hold_ms", int, *HOLD_LIMITS_MS, "must be 10 to 1000")
+    choice("forward_axis", str, FORWARD_AXES, "must be like +x or -z")
+    number("led_brightness", int, *LED_LIMITS, "must be 10 to 255")
+    # Values that depend on others.
+    if "run_samples" in values and values.get("pre_trigger_samples", 0) > values["run_samples"] // 2:
+        errors["pre_trigger_samples"] = "at most half the samples per run"
+        values.pop("pre_trigger_samples", None)
+    if "accel_range_g" in values and values.get("trigger_threshold_g", 0) > values["accel_range_g"] / 2:
+        errors["trigger_threshold_g"] = "at most half the accelerometer range"
+        values.pop("trigger_threshold_g", None)
+    return values, errors
+
+
+def settings_text(values: dict) -> str:
+    """The settings file: what is written to the board as-is."""
+    lines = ["# acc3l3rator settings: written to the board's `config` partition, read at power-up.",
+             "# One key=value per line; # starts a comment. Anything missing or out of range",
+             "# uses its default (see the README)."]
+    lines += [f"{k}={values[k]:g}" if isinstance(values[k], float) else f"{k}={values[k]}"
+              for k in DEFAULT_SETTINGS if k in values]
+    return "\n".join(lines) + "\n"
+
+
+def parse_settings_text(text: str) -> tuple[dict, list[str]]:
+    """Reads a settings file. Returns its key=value pairs (as text) and a
+    note for each line that isn't one or has an unknown key."""
+    found, notes = {}, []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            notes.append(f"ignored `{line}` (not key=value)")
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        if k not in DEFAULT_SETTINGS:
+            notes.append(f"ignored unknown setting `{k}`")
+            continue
+        found[k] = v
+    return found, notes
+
+
+def run_timing(values: dict) -> str:
+    """How long a run lasts with these settings."""
+    try:
+        rate, n, pre = values["sample_rate_hz"], values["run_samples"], values["pre_trigger_samples"]
+    except KeyError:
+        return ""
+    return (f"A run is {n / rate:.1f} s: {pre / rate:.1f} s before launch, {(n - pre) / rate:.1f} s after, "
+            f"{n * 16 / 1000:.0f} KB on the board.")
+
+
+def partition_offset(table: Path, name: str) -> int:
+    """The flash offset of partition `name` in an ESP-IDF partition CSV."""
+    for line in table.read_text().splitlines():
+        cols = [c.strip() for c in line.split("#", 1)[0].split(",")]
+        if len(cols) >= 5 and cols[0] == name:
+            return int(cols[3], 0)
+    raise ValueError(f"{table.name} has no `{name}` partition")
 
 
 def find_tool(name: str) -> str | None:
@@ -1736,39 +1872,222 @@ class App(tk.Tk):
     def _build_flash(self) -> None:
         tab = ttk.Frame(self.nb, padding=8)
         self.nb.add(tab, text="Flash")
+        self.flash_tab = tab
+        tab.columnconfigure(0, weight=1)
         tab.columnconfigure(1, weight=1)
-        tab.rowconfigure(5, weight=1)
+        tab.rowconfigure(1, weight=1)
 
-        ttk.Label(tab, text="Firmware (ELF)").grid(row=0, column=0, sticky="w")
+        fw = ttk.LabelFrame(tab, text="Firmware", padding=10)
+        fw.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        fw.columnconfigure(1, weight=1)
+        ttk.Label(fw, text="Firmware (ELF)").grid(row=0, column=0, sticky="w")
         self.elf_var = tk.StringVar(value=str(DEFAULT_ELF))
-        ttk.Entry(tab, textvariable=self.elf_var).grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(tab, text="Browse...", command=self._pick_elf).grid(row=0, column=2)
+        ttk.Entry(fw, textvariable=self.elf_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(fw, text="Browse...", command=self._pick_elf).grid(row=0, column=2)
 
         self.build_var = tk.BooleanVar(value=(ROOT / "Cargo.toml").exists())
-        ttk.Checkbutton(tab, text="Build first (cargo build --release)", variable=self.build_var).grid(
+        ttk.Checkbutton(fw, text="Build first (cargo build --release)", variable=self.build_var).grid(
             row=1, column=1, sticky="w", pady=(6, 0)
         )
         self.reconnect_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(tab, text="Connect to the board afterwards", variable=self.reconnect_var).grid(
+        ttk.Checkbutton(fw, text="Connect to the board afterwards", variable=self.reconnect_var).grid(
             row=2, column=1, sticky="w"
         )
-        self.flash_btn = ttk.Button(tab, text="Flash board", command=self.flash)
-        self.flash_btn.grid(row=3, column=1, sticky="w", pady=8)
-        ttk.Label(
-            tab,
-            text=f"Flashes with {PARTITIONS.name}, which keeps the partition that stores runs. "
-            "Runs already on the board survive reflashing.",
-            style="Hint.TLabel",
-        ).grid(row=4, column=0, columnspan=3, sticky="w")
+        self.flash_settings_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fw, text="Also write the board settings (right)", variable=self.flash_settings_var).grid(
+            row=3, column=1, sticky="w"
+        )
+        self.flash_btn = ttk.Button(fw, text="Flash board", command=self.flash)
+        self.flash_btn.grid(row=4, column=1, sticky="w", pady=8)
+        self.flash_hint = ttk.Label(
+            fw,
+            text=f"Flashes with {PARTITIONS.name}, which keeps the partitions that store runs and "
+            "settings. Runs and settings already on the board survive reflashing.",
+            style="Hint.TLabel", wraplength=420, justify="left",
+        )
+        self.flash_hint.grid(row=5, column=0, columnspan=3, sticky="w")
+
+        box = ttk.LabelFrame(tab, text="Board settings", padding=10)
+        box.grid(row=0, column=1, sticky="nsew")
+        self._build_settings(box)
 
         self.flash_log = scrolledtext.ScrolledText(
-            tab, font=self.font_mono, state="disabled", height=10, relief="flat",
+            tab, font=self.font_mono, state="disabled", height=8, relief="flat",
             background="#fbfbfa", borderwidth=1,
         )
-        self.flash_log.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+        self.flash_log.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
         self.flash_log.tag_configure("error", foreground="#b00020")
         self.flash_log.tag_configure("ok", foreground="#2e7d32")
         self.flash_log.tag_configure("cmd", foreground="#1565c0")
+
+    # (key, label, widget, options or (low, high, step), unit)
+    SETTING_FIELDS = [
+        ("sample_rate_hz", "Sample rate", "combo", [str(r) for r in SAMPLE_RATES], "Hz"),
+        ("accel_range_g", "Accel range  ±", "combo", [str(g) for g in ACCEL_RANGES_G], "g"),
+        ("run_samples", "Samples per run", "spin", (*RUN_SAMPLES_LIMITS, 500), ""),
+        ("pre_trigger_samples", "Before launch", "spin", (0, RUN_SAMPLES_LIMITS[1] // 2, 50), "samples"),
+        ("trigger_mode", "Trigger", "combo", list(TRIGGER_MODES), ""),
+        ("trigger_threshold_g", "Trigger at", "spin", (*THRESHOLD_LIMITS_G, 0.05), "g"),
+        ("trigger_hold_ms", "Held for", "spin", (*HOLD_LIMITS_MS, 10), "ms"),
+        ("forward_axis", "Forward axis", "combo", list(FORWARD_AXES), ""),
+        ("led_brightness", "LED brightness", "spin", (*LED_LIMITS, 5), "of 255"),
+    ]
+
+    def _build_settings(self, box) -> None:
+        self.setting_vars = {k: tk.StringVar(value=str(v)) for k, v in DEFAULT_SETTINGS.items()}
+        self.board_settings: dict | None = None
+        self.want_board_settings = False
+        form = ttk.Frame(box)
+        form.grid(row=0, column=0, sticky="w")
+        for i, (key, label, kind, opts, unit) in enumerate(self.SETTING_FIELDS):
+            r, c = i // 2, (i % 2) * 3
+            ttk.Label(form, text=label).grid(row=r, column=c, sticky="w", padx=(0 if c == 0 else 16, 6), pady=2)
+            var = self.setting_vars[key]
+            if kind == "combo":
+                w = ttk.Combobox(form, textvariable=var, values=opts, state="readonly", width=10)
+            else:
+                lo, hi, step = opts
+                w = ttk.Spinbox(form, textvariable=var, from_=lo, to=hi, increment=step, width=9,
+                                format="%.2f" if isinstance(step, float) else "%.0f")
+            w.grid(row=r, column=c + 1, sticky="w", pady=2)
+            ttk.Label(form, text=unit, style="Hint.TLabel").grid(row=r, column=c + 2, sticky="w", padx=(4, 0))
+            var.trace_add("write", lambda *_a: self._settings_changed())
+
+        self.timing_var = tk.StringVar()
+        ttk.Label(box, textvariable=self.timing_var).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.settings_hint_var = tk.StringVar()
+        ttk.Label(box, textvariable=self.settings_hint_var, style="Hint.TLabel", wraplength=520,
+                  justify="left").grid(row=2, column=0, sticky="w")
+        self.settings_error_var = tk.StringVar()
+        ttk.Label(box, textvariable=self.settings_error_var, foreground="#b00020", justify="left").grid(
+            row=3, column=0, sticky="w")
+
+        buttons = ttk.Frame(box)
+        buttons.grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(buttons, text="Defaults", command=self._settings_defaults).pack(side="left")
+        ttk.Button(buttons, text="Load file...", command=self._settings_load).pack(side="left", padx=(4, 0))
+        ttk.Button(buttons, text="Save file...", command=self._settings_save).pack(side="left", padx=(4, 0))
+        b = ttk.Button(buttons, text="Read from board", command=self._settings_read_board)
+        b.pack(side="left", padx=(12, 0))
+        self.link_widgets.append(b)
+        self.write_settings_btn = ttk.Button(buttons, text="Write to board", command=self.write_settings)
+        self.write_settings_btn.pack(side="left", padx=(4, 0))
+        self.board_settings_var = tk.StringVar(value="On the board: connect to see its settings.")
+        ttk.Label(box, textvariable=self.board_settings_var, style="Hint.TLabel", wraplength=520,
+                  justify="left").grid(row=5, column=0, sticky="w", pady=(8, 0))
+
+        if SETTINGS_FILE.is_file():
+            self._apply_settings_text(SETTINGS_FILE.read_text(errors="replace"), quiet=True)
+        self._settings_changed()
+
+    def settings_values(self) -> tuple[dict, dict[str, str]]:
+        return check_settings({k: v.get() for k, v in self.setting_vars.items()})
+
+    def _settings_changed(self) -> None:
+        values, errors = self.settings_values()
+        self.timing_var.set(run_timing(values))
+        labels = {k: label.strip(" ±") for k, label, *_ in self.SETTING_FIELDS}
+        self.settings_error_var.set("\n".join(f"{labels[k]}: {why}." for k, why in errors.items()))
+        hints = []
+        if values.get("trigger_mode") == "horizontal":
+            hints.append("Trigger: a push in any horizontal direction, so the board can sit at any angle. "
+                         "Braking, cornering and reversing count too: arm it at the line.")
+        elif values.get("trigger_mode") == "forward":
+            hints.append("Trigger: forward along the forward axis only. Keep that axis within about 45° "
+                         "of the car's forward direction.")
+        if values.get("accel_range_g") == 2:
+            hints.append("±2 g can clip a hard launch or hard braking.")
+        self.settings_hint_var.set(" ".join(hints))
+        self.write_settings_btn.state(["disabled" if errors or self.flash_proc else "!disabled"])
+
+    def _apply_settings_text(self, text: str, quiet: bool = False) -> None:
+        """Fills the form from a settings file: its values over the defaults,
+        as the firmware reads it."""
+        found, notes = parse_settings_text(text)
+        for k, v in {**{k: str(v) for k, v in DEFAULT_SETTINGS.items()}, **found}.items():
+            self.setting_vars[k].set(v)
+        if notes and not quiet:
+            messagebox.showwarning("Settings file", "Some lines were not used:\n\n" + "\n".join(notes))
+
+    def _settings_defaults(self) -> None:
+        for k, v in DEFAULT_SETTINGS.items():
+            self.setting_vars[k].set(str(v))
+
+    def _settings_load(self) -> None:
+        p = filedialog.askopenfilename(initialdir=str(SETTINGS_FILE.parent),
+                                       filetypes=[("Settings", "*.config"), ("All files", "*")])
+        if p:
+            try:
+                self._apply_settings_text(Path(p).read_text(errors="replace"))
+            except OSError as e:
+                messagebox.showerror("Can't read settings", str(e))
+
+    def _settings_save(self) -> None:
+        values, errors = self.settings_values()
+        if errors:
+            messagebox.showerror("Settings not valid", self.settings_error_var.get())
+            return
+        p = filedialog.asksaveasfilename(initialdir=str(SETTINGS_FILE.parent), initialfile=SETTINGS_FILE.name,
+                                         defaultextension=".config", filetypes=[("Settings", "*.config")])
+        if p:
+            try:
+                Path(p).write_text(settings_text(values))
+                self.status(f"Saved settings to {p}.")
+            except OSError as e:
+                messagebox.showerror("Can't save settings", str(e))
+
+    def _settings_read_board(self) -> None:
+        self.want_board_settings = True
+        self.send("settings")
+
+    def on_board_settings(self, source: str, found: dict) -> None:
+        self.board_settings = found
+        g = found.get
+        summary = (f"{g('sample_rate_hz')} Hz, ±{g('accel_range_g')} g, {g('run_samples')} samples "
+                   f"({g('pre_trigger_samples')} before launch), trigger {g('trigger_threshold_g')} g "
+                   f"{g('trigger_mode')} for {g('trigger_hold_ms')} ms, forward {g('forward_axis')}, "
+                   f"LED {g('led_brightness')}")
+        self.board_settings_var.set(f"On the board ({source}): {summary}.")
+        if self.want_board_settings:
+            self.want_board_settings = False
+            for k, v in found.items():
+                if k in self.setting_vars:
+                    self.setting_vars[k].set(v)
+            self.status("Loaded the board's settings into the form.")
+
+    def _settings_step(self, espflash: str, port) -> list[str] | None:
+        """The command that writes the form's settings to the board, or None
+        (after saying why) if they can't be written."""
+        values, errors = self.settings_values()
+        if errors:
+            messagebox.showerror("Settings not valid", self.settings_error_var.get())
+            return None
+        try:
+            offset = partition_offset(PARTITIONS, SETTINGS_PARTITION)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("No settings partition", str(e))
+            return None
+        text = settings_text(values)
+        try:  # remembered for next time; the board gets a temporary copy
+            SETTINGS_FILE.write_text(text)
+        except OSError:
+            pass
+        path = Path(tempfile.gettempdir()) / "acc3l3rator-settings.config"
+        path.write_text(text)
+        return [espflash, "write-bin", "--chip", "esp32c3", "--port", port.device, "--non-interactive",
+                hex(offset), str(path)]
+
+    def write_settings(self) -> None:
+        """Writes only the settings: no build, no firmware flash."""
+        if self.flash_proc:
+            return
+        tools = self._flash_tools()
+        if tools is None:
+            return
+        port, espflash = tools
+        step = self._settings_step(espflash, port)
+        if step:
+            self._start_board_job([step], port, "settings")
 
     def _pick_elf(self) -> None:
         p = filedialog.askopenfilename(initialdir=str(Path(self.elf_var.get()).parent))
@@ -1782,17 +2101,25 @@ class App(tk.Tk):
         log.configure(state="disabled")
         log.see("end")
 
-    def flash(self) -> None:
-        if self.flash_proc:
-            return
+    def _flash_tools(self):
+        """The board's port and espflash, or None after saying what's missing."""
         p = self.selected_port()
         if p is None:
             messagebox.showwarning("No port", "No board found. Plug it in (with a data cable) and press Rescan.")
-            return
+            return None
         espflash = find_tool("espflash")
         if not espflash:
             messagebox.showerror("espflash not found", "Install it with:\n\ncargo install espflash")
+            return None
+        return p, espflash
+
+    def flash(self) -> None:
+        if self.flash_proc:
             return
+        tools = self._flash_tools()
+        if tools is None:
+            return
+        p, espflash = tools
         steps = []
         if self.build_var.get():
             cargo = find_tool("cargo")
@@ -1806,16 +2133,29 @@ class App(tk.Tk):
             return
         steps.append([espflash, "flash", "--chip", "esp32c3", "--partition-table", str(PARTITIONS),
                       "--port", p.device, "--non-interactive", elf])
+        what = "firmware"
+        if self.flash_settings_var.get():
+            step = self._settings_step(espflash, p)
+            if step is None:
+                return
+            steps.append(step)
+            what = "firmware and settings"
+        self._start_board_job(steps, p, what)
 
+    def _start_board_job(self, steps: list[list[str]], p, what: str) -> None:
+        """Runs espflash (and cargo) steps against the board, off the UI thread."""
+        self.flash_what = what
         self.reconnect_serial = p.serial_number if (self.reconnect_var.get() or self.link) else None
         if self.link:
             self.disconnect("Disconnected for flashing.")
         self.flash_btn.state(["disabled"])
+        self.write_settings_btn.state(["disabled"])
         self.connect_btn.state(["disabled"])
         self.flash_log.configure(state="normal")
         self.flash_log.delete("1.0", "end")
         self.flash_log.configure(state="disabled")
-        self.status("Flashing... don't unplug the board.")
+        self.nb.select(self.flash_tab)
+        self.status(f"Writing {what}... don't unplug the board.")
         self.set_state("flashing")
         threading.Thread(target=self._flash_worker, args=(steps,), daemon=True).start()
 
@@ -1857,13 +2197,15 @@ class App(tk.Tk):
     def on_flash_done(self, error: str | None) -> None:
         self.flash_btn.state(["!disabled"])
         self.connect_btn.state(["!disabled"])
+        self._settings_changed()  # re-enables Write to board if the settings are valid
+        what = getattr(self, "flash_what", "firmware")
         if error:
             self.flash_write(f"Failed: {error}", "error")
-            self.status(f"Flashing failed: {error}. See the Flash tab.")
+            self.status(f"Writing {what} failed: {error}. See the Flash tab.")
             self.set_state("flash failed")
             return
-        self.flash_write("Done. The board restarted with the new firmware.", "ok")
-        self.status("Flashed. The board restarted with the new firmware.")
+        self.flash_write(f"Done. The board restarted with the new {what}.", "ok")
+        self.status(f"Wrote the {what}. The board restarted.")
         self.set_state("not connected")
         serial_no = self.reconnect_serial
         if serial_no and self.reconnect_var.get():
@@ -1924,6 +2266,8 @@ class App(tk.Tk):
             self.flash_write(ev[1], ev[2])
         elif kind == "flash_done":
             self.on_flash_done(ev[1])
+        elif kind == "board_settings":
+            self.on_board_settings(ev[1], ev[2])
 
     def status(self, text: str) -> None:
         self.status_var.set(text)

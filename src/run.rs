@@ -94,6 +94,21 @@ impl TriggerMode {
             TriggerMode::ForwardAxis => "forward",
         }
     }
+
+    const fn code(self) -> u8 {
+        match self {
+            TriggerMode::Horizontal => 1,
+            TriggerMode::ForwardAxis => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(TriggerMode::Horizontal),
+            2 => Some(TriggerMode::ForwardAxis),
+            _ => None,
+        }
+    }
 }
 
 /// Settings for launch detection, in raw counts and samples.
@@ -318,6 +333,11 @@ pub struct RunHeader {
     pub gaps: u32,
     /// FNV-1a hash of the sample bytes, to detect a damaged run.
     pub data_hash: u32,
+    /// The trigger settings the run was recorded with. `None` and zeros in
+    /// runs saved before they were recorded.
+    pub trigger_mode: Option<TriggerMode>,
+    pub trigger_threshold_mg: u16,
+    pub trigger_hold_ms: u16,
 }
 
 impl RunHeader {
@@ -342,6 +362,11 @@ impl RunHeader {
         }
         b[32..36].copy_from_slice(&self.gaps.to_le_bytes());
         b[36..40].copy_from_slice(&self.data_hash.to_le_bytes());
+        // Bytes 40..60 were zero before these existed, which reads as "not
+        // recorded", so older runs still parse.
+        b[40] = self.trigger_mode.map_or(0, TriggerMode::code);
+        b[42..44].copy_from_slice(&self.trigger_threshold_mg.to_le_bytes());
+        b[44..46].copy_from_slice(&self.trigger_hold_ms.to_le_bytes());
         let hash = fnv1a(FNV_INIT, &b[..60]);
         b[60..64].copy_from_slice(&hash.to_le_bytes());
         b
@@ -370,6 +395,9 @@ impl RunHeader {
             bias: [u16_at(26) as i16, u16_at(28) as i16, u16_at(30) as i16],
             gaps: u32_at(32),
             data_hash: u32_at(36),
+            trigger_mode: TriggerMode::from_code(b[40]),
+            trigger_threshold_mg: u16_at(42),
+            trigger_hold_ms: u16_at(44),
         })
     }
 

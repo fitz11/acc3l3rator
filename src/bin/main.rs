@@ -21,9 +21,11 @@ use core::cell::Cell;
 use acc3l3rator::config;
 use acc3l3rator::led::{self, Ws2812};
 use acc3l3rator::mpu6050::{self, Mpu6050};
+use acc3l3rator::mpu6050::GyroRange;
 use acc3l3rator::run::{Capture, Recorder, RunHeader, Sample, Trigger, horizontal_sq};
+use acc3l3rator::settings::{self, Issue, Settings};
 use acc3l3rator::status::{Status, StorageHealth};
-use acc3l3rator::storage::{RunStore, SCRATCH_SIZE, StoredRun};
+use acc3l3rator::storage::{self, RunStore, SCRATCH_SIZE, StoreError, StoredRun};
 use critical_section::Mutex;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, select3};
@@ -59,12 +61,17 @@ static STATUS: Mutex<Cell<Status>> = Mutex::new(Cell::new(Status::Starting));
 static STORAGE: Mutex<Cell<StorageHealth>> = Mutex::new(Cell::new(StorageHealth::Unknown));
 static LATEST: Mutex<Cell<Option<Sample>>> = Mutex::new(Cell::new(None));
 static BIAS: Mutex<Cell<[i16; 3]>> = Mutex::new(Cell::new([0; 3]));
+/// Read from the `config` partition at power-up, then fixed until restart.
+static SETTINGS: Mutex<Cell<Settings>> = Mutex::new(Cell::new(Settings::DEFAULT));
+/// Where [`SETTINGS`] came from, for `settings` and `status`.
+static SETTINGS_SOURCE: Mutex<Cell<&'static str>> = Mutex::new(Cell::new("defaults"));
 
 /// The sampler hands a finished run to the main task through this.
 static CAPTURE_DONE: Signal<CriticalSectionRawMutex, Capture> = Signal::new();
 
-static RUN_BUFFER: ConstStaticCell<[Sample; config::RUN_SAMPLES]> =
-    ConstStaticCell::new([Sample::ZERO; config::RUN_SAMPLES]);
+const RUN_BUFFER_LEN: usize = settings::RUN_SAMPLES_MAX as usize;
+static RUN_BUFFER: ConstStaticCell<[Sample; RUN_BUFFER_LEN]> =
+    ConstStaticCell::new([Sample::ZERO; RUN_BUFFER_LEN]);
 static FLASH_SCRATCH: ConstStaticCell<[u8; SCRATCH_SIZE]> = ConstStaticCell::new([0; SCRATCH_SIZE]);
 
 fn set<T: Copy>(cell: &Mutex<Cell<T>>, value: T) {
@@ -75,13 +82,13 @@ fn get<T: Copy>(cell: &Mutex<Cell<T>>) -> T {
     critical_section::with(|cs| cell.borrow(cs).get())
 }
 
-const LSB_PER_G: f32 = config::MPU.accel_range.lsb_per_g() as f32;
-const LSB_PER_DPS: f32 = config::MPU.gyro_range.lsb_per_dps_x10() as f32 / 10.0;
-
-const fn ms_to_samples(ms: u32) -> u32 {
-    let n = (ms * config::SAMPLE_RATE_HZ).div_ceil(1000);
-    if n == 0 { 1 } else { n }
+/// Raw accelerometer counts per g with the current settings.
+fn lsb_per_g() -> f32 {
+    get(&SETTINGS).accel_range.lsb_per_g() as f32
 }
+
+/// The gyro range is fixed (see [`Settings::mpu`]).
+const LSB_PER_DPS: f32 = GyroRange::Dps500.lsb_per_dps_x10() as f32 / 10.0;
 
 #[allow(
     clippy::large_stack_frames,
@@ -99,6 +106,11 @@ async fn main(spawner: Spawner) -> ! {
 
     println!();
     println!("acc3l3rator {}", env!("CARGO_PKG_VERSION"));
+
+    // Settings before anything that uses them (the LED's brightness, too).
+    let mut flash = FlashStorage::new(peripherals.FLASH);
+    let scratch = FLASH_SCRATCH.take();
+    load_settings(&mut flash, scratch);
 
     // Status LED first, so it shows something from the start.
     let rmt = Rmt::new(peripherals.RMT, Rate::from_mhz(Ws2812::RMT_FREQUENCY_MHZ))
@@ -137,8 +149,7 @@ async fn main(spawner: Spawner) -> ! {
         .expect("sampler task not already running"),
     );
 
-    let mut store = match RunStore::open(FlashStorage::new(peripherals.FLASH), FLASH_SCRATCH.take())
-    {
+    let mut store = match RunStore::open(flash, scratch) {
         Ok(store) => Some(store),
         Err(e) => {
             println!(
@@ -225,9 +236,11 @@ impl Sensor {
 }
 
 #[embassy_executor::task]
-async fn sampler(mut sensor: Sensor, buf: &'static mut [Sample; config::RUN_SAMPLES]) {
+async fn sampler(mut sensor: Sensor, buf: &'static mut [Sample; RUN_BUFFER_LEN]) {
+    // Settings are read in place rather than kept in a local: the task's
+    // state lives across every await, and must stay small.
     loop {
-        match sensor.imu.init(&config::MPU, &mut Delay).await {
+        match sensor.imu.init(&get(&SETTINGS).mpu(), &mut Delay).await {
             Ok(who) => {
                 report_sensor_found(who);
                 break;
@@ -240,24 +253,10 @@ async fn sampler(mut sensor: Sensor, buf: &'static mut [Sample; config::RUN_SAMP
         }
     }
 
-    let trigger = Trigger {
-        mode: config::TRIGGER_MODE,
-        axis: config::FORWARD_AXIS,
-        sign: config::FORWARD_SIGN,
-        threshold: (config::TRIGGER_THRESHOLD_G * LSB_PER_G) as i32,
-        hold_samples: ms_to_samples(config::TRIGGER_HOLD_MS),
-    };
-
+    let trigger = configured_trigger();
     let bias = zero(&mut sensor, &trigger).await;
     set(&BIAS, bias);
-
-    let mut recorder = Recorder::new(
-        buf,
-        config::PRE_TRIGGER_SAMPLES,
-        trigger,
-        bias,
-        config::SAMPLE_RATE_HZ,
-    );
+    let mut recorder = configured_recorder(buf, trigger, bias);
     set(&STATUS, Status::Armed);
     println!("Armed. Waiting for launch.");
 
@@ -284,6 +283,29 @@ async fn sampler(mut sensor: Sensor, buf: &'static mut [Sample; config::RUN_SAMP
     }
 }
 
+fn configured_trigger() -> Trigger {
+    let s = get(&SETTINGS);
+    Trigger {
+        mode: s.trigger_mode,
+        axis: s.forward_axis,
+        sign: s.forward_sign,
+        threshold: (s.trigger_threshold_g * lsb_per_g()) as i32,
+        hold_samples: s.ms_to_samples(s.trigger_hold_ms),
+    }
+}
+
+/// A recorder using as much of the buffer (which holds the longest run
+/// allowed) as the settings ask for.
+fn configured_recorder(
+    buf: &'static mut [Sample; RUN_BUFFER_LEN],
+    trigger: Trigger,
+    bias: [i16; 3],
+) -> Recorder {
+    let s = get(&SETTINGS);
+    let (buf, _) = buf.split_at_mut(s.run_samples as usize);
+    Recorder::new(buf, s.pre_trigger_samples as usize, trigger, bias, s.sample_rate_hz)
+}
+
 #[inline(never)]
 fn report_sensor_found(who: u8) {
     let note = if who == mpu6050::GENUINE_WHO_AM_I {
@@ -293,16 +315,16 @@ fn report_sensor_found(who: u8) {
     };
     println!(
         "Sensor found: WHO_AM_I=0x{who:02x}{note}. {} Hz, ±{} g.",
-        config::SAMPLE_RATE_HZ,
-        32_768 / config::MPU.accel_range.lsb_per_g() as u32,
+        get(&SETTINGS).sample_rate_hz,
+        get(&SETTINGS).accel_range_g(),
     );
 }
 
 /// Measures the at-rest reading of each axis. Starts over if the car moves.
 async fn zero(sensor: &mut Sensor, trigger: &Trigger) -> [i16; 3] {
     set(&STATUS, Status::Zeroing { moved: false });
-    let n = ms_to_samples(config::CALIBRATION_MS);
-    let max_swing = (config::CALIBRATION_STILL_G * LSB_PER_G) as i32;
+    let n = get(&SETTINGS).ms_to_samples(config::CALIBRATION_MS);
+    let max_swing = (config::CALIBRATION_STILL_G * lsb_per_g()) as i32;
     let axis = trigger.axis.index();
 
     loop {
@@ -323,7 +345,7 @@ async fn zero(sensor: &mut Sensor, trigger: &Trigger) -> [i16; 3] {
         if hi - lo > max_swing {
             println!(
                 "Moved during zeroing (swing {:.3} g). Trying again.",
-                (hi - lo) as f32 / LSB_PER_G
+                (hi - lo) as f32 / lsb_per_g()
             );
             set(&STATUS, Status::Zeroing { moved: true });
             continue;
@@ -336,11 +358,12 @@ async fn zero(sensor: &mut Sensor, trigger: &Trigger) -> [i16; 3] {
 
 #[inline(never)]
 fn report_zeroed(bias: &[i16; 3]) {
+    let lsb_per_g = lsb_per_g();
     println!(
         "Zeroed: x={:.3} g, y={:.3} g, z={:.3} g at rest.",
-        bias[0] as f32 / LSB_PER_G,
-        bias[1] as f32 / LSB_PER_G,
-        bias[2] as f32 / LSB_PER_G,
+        bias[0] as f32 / lsb_per_g,
+        bias[1] as f32 / lsb_per_g,
+        bias[2] as f32 / lsb_per_g,
     );
 }
 
@@ -354,9 +377,10 @@ async fn status_led(mut led: Ws2812) {
     let mut shown: Option<led::Rgb> = None;
     let mut since_sent = 0u32;
     let mut warned = false;
+    let brightness = get(&SETTINGS).led_brightness;
     loop {
         let t_ms = start.elapsed().as_millis() as u32;
-        let color = led::pattern(get(&STATUS), get(&STORAGE), t_ms).scale(config::LED_BRIGHTNESS);
+        let color = led::pattern(get(&STATUS), get(&STORAGE), t_ms).scale(brightness);
         // Send on change, and once a second anyway in case electrical noise
         // corrupted the last frame.
         since_sent += 1;
@@ -384,18 +408,23 @@ fn save_capture(store: &mut Option<RunStore>, capture: &Capture) {
         set(&STATUS, Status::SaveFailed);
         return;
     };
+    let s = get(&SETTINGS);
+    let mpu = s.mpu();
     let template = RunHeader {
         run_id: 0,
-        sample_rate_hz: config::SAMPLE_RATE_HZ as u16,
+        sample_rate_hz: s.sample_rate_hz as u16,
         sample_count: 0,
         trigger_index: 0,
-        accel_lsb_per_g: config::MPU.accel_range.lsb_per_g(),
-        gyro_lsb_per_dps_x10: config::MPU.gyro_range.lsb_per_dps_x10(),
-        forward_axis: config::FORWARD_AXIS,
-        forward_sign: config::FORWARD_SIGN,
+        accel_lsb_per_g: mpu.accel_range.lsb_per_g(),
+        gyro_lsb_per_dps_x10: mpu.gyro_range.lsb_per_dps_x10(),
+        forward_axis: s.forward_axis,
+        forward_sign: s.forward_sign,
         bias: [0; 3],
         gaps: 0,
         data_hash: 0,
+        trigger_mode: Some(s.trigger_mode),
+        trigger_threshold_mg: (s.trigger_threshold_g * 1000.0 + 0.5) as u16,
+        trigger_hold_ms: s.trigger_hold_ms as u16,
     };
     match store.save(capture, template) {
         Ok(run) => {
@@ -494,6 +523,15 @@ fn print_csv_header(h: &RunHeader) {
     println!("# acc3l3rator run format=2");
     println!("# [config]");
     println!("# sample_rate_hz={}", h.sample_rate_hz);
+    println!("# accel_range_g={}", 32_768 / h.accel_lsb_per_g as u32);
+    if let Some(mode) = h.trigger_mode {
+        println!("# trigger_mode={}", mode.name());
+        println!(
+            "# trigger_threshold_g={}",
+            h.trigger_threshold_mg as f32 / 1000.0
+        );
+        println!("# trigger_hold_ms={}", h.trigger_hold_ms);
+    }
     println!("# [run]");
     println!("# run_id={}", h.run_id);
     println!("# samples={}", h.sample_count);
@@ -536,17 +574,19 @@ fn print_csv_row(h: &RunHeader, s: &Sample) {
 fn print_live() {
     let Some(s) = get(&LATEST) else { return };
     let bias = get(&BIAS);
-    let fwd = config::FORWARD_AXIS.index();
-    let fwd_g =
-        config::FORWARD_SIGN as f32 * (s.accel[fwd] as i32 - bias[fwd] as i32) as f32 / LSB_PER_G;
-    let horiz_g = horizontal_sq(&s.accel, &bias).isqrt() as f32 / LSB_PER_G;
+    let settings = get(&SETTINGS);
+    let lsb_per_g = lsb_per_g();
+    let fwd = settings.forward_axis.index();
+    let fwd_g = settings.forward_sign as f32 * (s.accel[fwd] as i32 - bias[fwd] as i32) as f32
+        / lsb_per_g;
+    let horiz_g = horizontal_sq(&s.accel, &bias).isqrt() as f32 / lsb_per_g;
     println!(
         "fwd {:+.3} g | accel x {:+.3} y {:+.3} z {:+.3} g | gyro x {:+.1} y {:+.1} z {:+.1} dps \
          | horiz {:.3} g",
         fwd_g,
-        s.accel[0] as f32 / LSB_PER_G,
-        s.accel[1] as f32 / LSB_PER_G,
-        s.accel[2] as f32 / LSB_PER_G,
+        s.accel[0] as f32 / lsb_per_g,
+        s.accel[1] as f32 / lsb_per_g,
+        s.accel[2] as f32 / lsb_per_g,
         s.gyro[0] as f32 / LSB_PER_DPS,
         s.gyro[1] as f32 / LSB_PER_DPS,
         s.gyro[2] as f32 / LSB_PER_DPS,
@@ -556,15 +596,93 @@ fn print_live() {
 
 #[inline(never)]
 fn print_status() {
+    let s = get(&SETTINGS);
     println!("Status: {:?}, storage: {:?}", get(&STATUS), get(&STORAGE));
     println!(
         "Sample rate {} Hz, forward axis {}{}, trigger {} g {} for {} ms.",
-        config::SAMPLE_RATE_HZ,
-        if config::FORWARD_SIGN < 0 { "-" } else { "+" },
-        config::FORWARD_AXIS.name(),
-        config::TRIGGER_THRESHOLD_G,
-        config::TRIGGER_MODE.name(),
-        config::TRIGGER_HOLD_MS,
+        s.sample_rate_hz,
+        if s.forward_sign < 0 { "-" } else { "+" },
+        s.forward_axis.name(),
+        s.trigger_threshold_g,
+        s.trigger_mode.name(),
+        s.trigger_hold_ms,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+/// Reads the settings from the `config` partition into [`SETTINGS`],
+/// reporting every line it could not use. Falls back to the defaults.
+fn load_settings(flash: &mut FlashStorage<'static>, scratch: &mut [u8; SCRATCH_SIZE]) {
+    let source = match storage::read_partition_start(flash, scratch, settings::PARTITION_LABEL) {
+        Ok(len) => {
+            let text = &scratch[..len.min(settings::MAX_LEN)];
+            if text.first().is_none_or(|&b| b == 0xFF) {
+                "defaults: no settings written"
+            } else {
+                let (s, applied) = Settings::parse(text, report_settings_issue);
+                set(&SETTINGS, s);
+                if applied == 0 {
+                    "defaults: the config partition holds no valid settings"
+                } else {
+                    "config partition"
+                }
+            }
+        }
+        Err(StoreError::NoPartition) => {
+            "defaults: no config partition (flash with this version's partitions.csv)"
+        }
+        Err(e) => {
+            println!("WARNING: couldn't read the settings ({e:?}); using defaults.");
+            "defaults: config partition unreadable"
+        }
+    };
+    set(&SETTINGS_SOURCE, source);
+    print_settings();
+}
+
+#[inline(never)]
+fn report_settings_issue(issue: Issue<'_>) {
+    match issue {
+        Issue::NotText => println!("WARNING: settings: the config partition doesn't hold text."),
+        Issue::NotKeyValue(line) => {
+            println!("WARNING: settings: ignored `{line}` (not key=value).")
+        }
+        Issue::BadValue { key, value, why } => {
+            println!("WARNING: settings: ignored {key}={value}: {why}.")
+        }
+        Issue::Adjusted(key, why) => println!("WARNING: settings: {key} changed: {why}."),
+    }
+}
+
+/// One line, so the desktop app can read it back:
+/// `Settings (<source>): key=value ...`.
+#[inline(never)]
+fn print_settings() {
+    let s = get(&SETTINGS);
+    println!(
+        "Settings ({}): sample_rate_hz={} accel_range_g={} run_samples={} \
+         pre_trigger_samples={} trigger_mode={} trigger_threshold_g={} trigger_hold_ms={} \
+         forward_axis={}{} led_brightness={}",
+        get(&SETTINGS_SOURCE),
+        s.sample_rate_hz,
+        s.accel_range_g(),
+        s.run_samples,
+        s.pre_trigger_samples,
+        s.trigger_mode.name(),
+        s.trigger_threshold_g,
+        s.trigger_hold_ms,
+        if s.forward_sign < 0 { "-" } else { "+" },
+        s.forward_axis.name(),
+        s.led_brightness,
+    );
+    let rate = s.sample_rate_hz as f32;
+    println!(
+        "A run is {:.1} s: {:.1} s before launch, {:.1} s after.",
+        s.run_samples as f32 / rate,
+        s.pre_trigger_samples as f32 / rate,
+        (s.run_samples - s.pre_trigger_samples) as f32 / rate,
     );
 }
 
@@ -577,6 +695,7 @@ Commands:
   list          stored runs
   dump [id]     print a run as CSV (newest if no id)
   live          toggle a 10 Hz readout of the sensor
+  settings      the settings in use, and where they came from
   erase yes     delete every stored run
   help          this text";
 
@@ -635,6 +754,7 @@ impl Console {
         match (cmd, arg) {
             ("help", _) => println!("{HELP}"),
             ("status", _) => print_status(),
+            ("settings", _) => print_settings(),
             ("list", _) => list_runs(store.as_mut().unwrap()),
             ("dump", None) => dump_run(store.as_mut().unwrap(), None),
             ("dump", Some(id)) => match id.parse() {

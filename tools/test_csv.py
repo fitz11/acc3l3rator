@@ -83,7 +83,7 @@ def test_unknown_settings_and_sections_are_kept_not_fatal(tmp_path):
                     extra_sections=["# [wheel]", "# pulses_per_rev=48"])
     run = gui.load_run_csv(write(tmp_path, lines))
     assert run.config == {"sample_rate_hz": "200", "gyro": "off", "accel_range_g": "8"}
-    assert gui.describe_config(run.config) == ["recorded at 200 Hz", "gyro=off", "accel_range_g=8"]
+    assert gui.describe_config(run.config) == ["recorded at 200 Hz", "±8 g", "gyro=off"]
     assert run.meta["pulses_per_rev"] == "48"
     assert run.forward is not None
 

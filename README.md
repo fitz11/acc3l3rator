@@ -52,25 +52,27 @@ cargo run --release
 ```
 
 The runner in `.cargo/config.toml` passes `--partition-table partitions.csv`,
-which adds the `runlog` partition that stores runs. Flashing without it means
-runs are not saved. Reflashing does not erase stored runs.
+which adds the `runlog` partition that stores runs and the `config` partition
+that holds the settings (see [Settings](#settings)). Flashing without it means
+runs are not saved and settings are not read. Reflashing does not erase
+stored runs or settings.
 
 ## At the track
 
 1. Mount the board rigidly, at any angle. Pointing the sensor's X axis
-   forward (or setting `FORWARD_AXIS` / `FORWARD_SIGN` in `src/config.rs`)
-   makes the `fwd_g` column read straight away; the desktop app works out
-   the real forward direction either way.
+   forward (or setting `forward_axis`, see [Settings](#settings)) makes the
+   `fwd_g` column read straight away; the desktop app works out the real
+   forward direction either way.
 2. At the line, power it from a USB power bank with the car level and
    still. It zeroes for 1 second (yellow), measuring which way is down,
    then arms (green).
 3. Make the pass. A push of over 0.25 g in any horizontal direction, held
    for 80 ms, starts the recording, which keeps the 1 s before launch and
-   the 59 s after. Braking, cornering and reversing count as pushes too, so
-   arm it at the line rather than in the pits, or press Restart board in
-   the app once staged. To trigger on forward pushes only, set
-   `TRIGGER_MODE` to `ForwardAxis` (then keep X within about 45° of
-   forward).
+   the 59 s after (with the default settings). Braking, cornering and
+   reversing count as pushes too, so arm it at the line rather than in the
+   pits, or press Restart board in the app once staged. To trigger on
+   forward pushes only, set `trigger_mode=forward` (then keep the forward
+   axis within about 45° of forward).
 4. The run is saved to flash. Wait for the slow white blink before
    unplugging. Each power-up records **one** run, so the
    drive back cannot overwrite it. Power-cycle before the next pass.
@@ -111,7 +113,12 @@ uv run tools/gui.py                      # fetches pyserial + matplotlib itself
   the same mounting should point the same way; the summary says how
   closely the trusted ones agree. A canted board's forward axis leaves the
   board's plane: its "elevation" says by how much.
-- **Flash**: builds and flashes with `partitions.csv`. Stored runs survive.
+- **Flash**: builds and flashes with `partitions.csv`; stored runs and
+  settings survive. **Board settings** edits the settings (below), with the
+  run length worked out as you type, and checks them against the same
+  limits as the firmware. *Write to board* writes just the settings, no
+  build or flash needed; *Read from board* loads the board's. The app
+  remembers the last settings written in `acc3l3rator.config`.
 
 **Restart board (re-arm)** restarts the logger so it records the next run,
 without unplugging it. Opening the port restarts the board too.
@@ -156,6 +163,10 @@ the data:
 # acc3l3rator run format=2
 # [config]
 # sample_rate_hz=200
+# accel_range_g=8
+# trigger_mode=horizontal
+# trigger_threshold_g=0.25
+# trigger_hold_ms=80
 # [run]
 # run_id=3
 # samples=12000
@@ -169,8 +180,9 @@ t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,fwd_g
 ...
 ```
 
-- `[config]`: the firmware settings the run was **recorded** with, stored
-  with the run, so reflashing with other settings doesn't change them.
+- `[config]`: the settings the run was **recorded** with, stored with the
+  run, so changing the settings later doesn't change them. Runs recorded
+  before a setting was stored leave it out.
 - `[run]`: facts about the recording: `trigger_index` is the launch
   sample, `bias_g` the at-rest reading, `gaps` the count of missed samples.
 - `[data]`: `t_s` (seconds from launch), `ax_g ay_g az_g` (raw, gravity
@@ -184,6 +196,37 @@ lines as comments.
 
 ## Settings
 
-Everything tunable is in `src/config.rs`: range (±8 g by default), filter,
-sample rate (200 Hz), run length (60 s), trigger mode and threshold, and
-mounting axis.
+The settings live as text in the board's `config` flash partition, so they
+change without rebuilding the firmware. The board reads them at power-up;
+`settings` on the console (or the boot message) shows the ones in use.
+
+| Setting | Default | Allowed | |
+|---|---|---|---|
+| `sample_rate_hz` | 200 | 100, 125, 200, 250 | samples per second |
+| `accel_range_g` | 8 | 2, 4, 8, 16 | ±g before readings clip; ±2 g can clip a hard launch |
+| `run_samples` | 12000 | 1000 to 12000 | samples per run: at 200 Hz, 12000 is 60 s |
+| `pre_trigger_samples` | 1 s worth | 0 to half of `run_samples` | samples kept from before launch |
+| `trigger_mode` | horizontal | horizontal, forward | what starts a run: a push in any horizontal direction, or forward along `forward_axis` only |
+| `trigger_threshold_g` | 0.25 | 0.05 to 2.0, at most half the range | how hard the push must be |
+| `trigger_hold_ms` | 80 | 10 to 1000 | how long it must last, so bumps don't count |
+| `forward_axis` | +x | +x, -x, +y, -y, +z, -z | the sensor axis that points forward, for `fwd_g` and the forward trigger |
+| `led_brightness` | 100 | 10 to 255 | status LED brightness |
+
+A settings file is one `key=value` per line, `#` starting a comment:
+
+```
+sample_rate_hz=200
+accel_range_g=8
+trigger_threshold_g=0.3
+```
+
+The Flash tab writes it. Without the app, write it with
+`espflash write-bin 0xe000 acc3l3rator.config` (`0xe000` is the `config`
+partition in `partitions.csv`). A missing setting uses its default; a value
+out of range, an unknown key, or a malformed line is reported on the console
+and that setting uses its default, so a bad file can't stop the logger
+working. Each run records the settings it was made with (see the CSV's
+`[config]` section).
+
+The gyro range (±500 °/s), the sensor's 44 Hz filter, and the zeroing
+window are fixed in the firmware (`src/settings.rs`, `src/config.rs`).
